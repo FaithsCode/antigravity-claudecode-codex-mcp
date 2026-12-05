@@ -1,0 +1,339 @@
+{
+  "pools": {
+    "agy_gemini": {
+      "label": "AGY Gemini 池",
+      "models": [
+        "Gemini 4 Carbon",
+        "Gemini 4 Neon",
+        "Gemini 4 Hydrogen"
+      ]
+    },
+    "agy_claude": {
+      "label": "AGY Claude 池",
+      "models": [
+        "Claude Opus 5.5",
+        "Claude Sonnet"
+      ]
+    },
+    "codex": {
+      "label": "Codex CLI 池",
+      "models": [
+        "gpt-6.2-sol",
+        "gpt-6.2-astra"
+      ]
+    },
+    "claude_mcp": {
+      "label": "Claude Code CLI 池",
+      "models": [
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "claude-fable-5.1"
+      ]
+    }
+  },
+  "roles": {
+    "planner": {
+      "label": "主控编排 (Orchestrator)",
+      "primary": "Gemini 4 Neon",
+      "fallback": "Gemini 4 Hydrogen"
+    },
+    "reviewer": {
+      "label": "异构审批 (Reviewer)",
+      "primary": "gpt-6.2-astra",
+      "fallback": "Claude Opus 5.5 / claude_ask(model=\"opus\")（高危跨厂终审或人工接管）"
+    },
+    "coder": {
+      "label": "重编码主力 (Coder)",
+      "primary": "gpt-6.2-sol",
+      "fallback": "Gemini 4 Hydrogen"
+    },
+    "fast_local": {
+      "label": "轻任务/检索/工具 (Fast)",
+      "primary": "Gemini 4 Hydrogen",
+      "fallback": "gpt-6.2-sol"
+    },
+    "writer_ui": {
+      "label": "文本/前端创作 (Writer/UI)",
+      "primary": "Claude Sonnet",
+      "fallback": "claude-sonnet-5-5 (claude MCP)"
+    }
+  },
+  "allowed_models": [
+    "gpt-6.2-sol",
+    "gpt-6.2-astra"
+  ],
+  "model_aliases": {
+    "gpt-6-luna": "gpt-6.2-sol",
+    "gpt-5.6-luna": "gpt-6.2-sol",
+    "gpt-5.6-sol": "gpt-6.2-sol",
+    "gpt-5.6-terra": "gpt-6.2-sol",
+    "gpt-5.5": "gpt-6.2-sol"
+  },
+  "model_effort_limits": {
+    "*": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra"
+    ]
+  },
+  "tiers": {
+    "FAST": {
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "low",
+      "fallback": [
+        "gpt-6.1-sol"
+      ]
+    },
+    "WORK": {
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium",
+      "fallback": [
+        "gpt-6.1-sol",
+        "gpt-6.1-terra"
+      ]
+    },
+    "HEAVY": {
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "high",
+      "fallback": [
+        "gpt-6.1-sol",
+        "gpt-6.1-terra"
+      ]
+    },
+    "REVIEW": {
+      "model": "gpt-6.2-astra",
+      "reasoning_effort": "medium",
+      "fallback": [
+        "gpt-6.2-sol",
+        "gpt-6-astra"
+      ]
+    },
+    "DEEP": {
+      "model": "gpt-6.2-astra",
+      "reasoning_effort": "xhigh",
+      "fallback": [
+        "gpt-6.2-sol",
+        "gpt-6-astra"
+      ]
+    },
+    "T1": {
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "low",
+      "fallback": [
+        "gpt-6.1-sol"
+      ]
+    },
+    "T2": {
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium",
+      "fallback": [
+        "gpt-6.1-sol",
+        "gpt-6.1-terra"
+      ]
+    },
+    "T3": {
+      "model": "gpt-6.2-astra",
+      "reasoning_effort": "medium",
+      "fallback": [
+        "gpt-6.2-sol",
+        "gpt-6-astra"
+      ]
+    }
+  },
+  "tool_defaults": {
+    "codex_run_task": {
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "medium"
+    },
+    "codex_start_task": {
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "high"
+    },
+    "codex_ask": {
+      "model": "gpt-6.2-astra",
+      "reasoning_effort": "medium"
+    }
+  },
+  "task_matrix": [
+    {
+      "domain": "研发",
+      "easy": "Hydrogen / Neon",
+      "hard": "Gemini Neon 拟方案 A + 独立双盲 claude_ask(model=\"opus\") 拟方案 B → Opus 综合定稿 → gpt-6.2-astra ([ROUTE:DEEP]) 红队终审",
+      "id": "arch",
+      "medium": "Gemini Neon 拟方案 A + 独立双盲 claude_ask(model=\"opus\") 拟方案 B → 汇总由 Opus 定稿输出",
+      "name": "1. 架构设计/方案"
+    },
+    {
+      "domain": "研发",
+      "easy": "1-2 文件：Hydrogen；单测/CRUD：gpt-6.2-sol/low ([ROUTE:FAST])",
+      "hard": "Neon/Opus 5.5 + gpt-6.2-astra 审方案 → codex_start_task [ROUTE:HEAVY] (gpt-6.2-sol/high) → 异构终审",
+      "id": "coding",
+      "medium": "Neon/Opus 5.5 规划 → gpt-6.2-sol/medium ([ROUTE:WORK]) 实现 → 强模型审批",
+      "name": "2. 业务编码/重构"
+    },
+    {
+      "domain": "研发",
+      "easy": "Hydrogen / stitch MCP",
+      "hard": "Opus 5.5（或 claude_run_task(model=\"opus\")）定设计系统与高审美页面 → Sonnet/claude MCP 实现 → astra + browser (flash) 验收",
+      "id": "ui",
+      "medium": "AGY Claude Sonnet → Claude MCP sonnet（AGY Claude 降额时）",
+      "name": "3. 前端 UI/交互"
+    },
+    {
+      "domain": "研发",
+      "easy": "Hydrogen 或 gpt-6.2-sol/low",
+      "hard": "gpt-6.2-astra ([ROUTE:REVIEW]) 与 Neon 双路根因分析 → gpt-6.2-sol/high ([ROUTE:HEAVY]) 修复 → 异构复验",
+      "id": "debug",
+      "medium": "gpt-6.2-sol/medium ([ROUTE:WORK]) 定位修复 + 单测验证",
+      "name": "4. Bug 排查/调优"
+    },
+    {
+      "domain": "研发",
+      "easy": "gpt-6.2-sol/low（Lint/单测）",
+      "hard": "gpt-6.2-astra ([ROUTE:DEEP]) 初审 PASS 后，高危改动（资金/数据/权限）追加 claude_ask(model=\"opus\") 跨厂异构终审",
+      "id": "review",
+      "medium": "与编写者异构的强模型（Neon / Opus 5.5 / gpt-6.2-astra）",
+      "name": "5. 代码评审/安全审计"
+    },
+    {
+      "domain": "数据运维",
+      "easy": "Hydrogen 或 gpt-6.2-sol/low",
+      "hard": "Neon/Opus 5.5 拟割接/回滚方案 + gpt-6.2-astra ([ROUTE:REVIEW]) 安全终审",
+      "id": "devops",
+      "medium": "gpt-6.2-sol/medium 写流水线/脚本 + Neon 审高危命令",
+      "name": "6. 运维/DevOps/CI"
+    },
+    {
+      "domain": "数据运维",
+      "easy": "Hydrogen 或 gpt-6.2-sol/low（清洗/SQL）",
+      "hard": "gpt-6.2-sol/high ([ROUTE:HEAVY]) 复杂计算 → Neon/Opus 5.5 + gpt-6.2-astra 双核口径",
+      "id": "data",
+      "medium": "gpt-6.2-sol/medium 建模/出图 → Neon 解读洞察",
+      "name": "7. 数据分析/建模"
+    },
+    {
+      "domain": "数据运维",
+      "easy": "AGY browser (flash)",
+      "hard": "browser (flash) 采集 → Neon 编排与汇总",
+      "id": "browser",
+      "medium": "browser (flash) + gpt-6.2-sol/low 结构化清洗",
+      "name": "8. 浏览器自动化"
+    },
+    {
+      "domain": "商业办公",
+      "easy": "AGY Hydrogen / 当前对话直答",
+      "hard": "Neon/Opus 5.5 主答 + gpt-6.2-astra ([ROUTE:REVIEW]) 反向质疑",
+      "id": "qa",
+      "medium": "Hydrogen / Neon / Sonnet",
+      "name": "9. 问答/辅导/脑暴"
+    },
+    {
+      "domain": "商业办公",
+      "easy": "Hydrogen (search_web/research)",
+      "hard": "Hydrogen 并发采集 → Neon/Opus 5.5 研判 + gpt-6.2-astra 抽检事实逻辑",
+      "id": "search",
+      "medium": "Hydrogen 并行采集 → Neon 整理",
+      "name": "10. 搜索/深度调研"
+    },
+    {
+      "domain": "商业办公",
+      "easy": "Hydrogen 直调 qcc-* MCP",
+      "hard": "Hydrogen 批量取数 → Opus 5.5/Neon 主笔 → 异构强模型（gpt-6.2-astra/另一池强模型）逐条风险复核",
+      "id": "dd",
+      "medium": "Hydrogen (qcc-*/mineru) 取数 → Neon/Opus 5.5 初审",
+      "name": "11. 尽调/财报/法务"
+    },
+    {
+      "domain": "商业办公",
+      "easy": "Hydrogen 调 mineru OCR / 格式转换",
+      "hard": "Neon 定结构 + gpt-6.2-sol/medium 建生成流水线 + 本地抽检",
+      "id": "office",
+      "medium": "Hydrogen 取数 + gpt-6.2-sol/low ([ROUTE:FAST]) 写 Office 批处理脚本",
+      "name": "12. 办公批处理/PDF"
+    },
+    {
+      "domain": "创作多模态",
+      "easy": "Hydrogen（邮件/周报/摘要/翻译）",
+      "hard": "Claude Opus 5.5（或 Neon）主笔 → 另一池强模型（Neon/Opus 5.5/gpt-6.2-astra）异构审校",
+      "id": "writing",
+      "medium": "AGY Claude Sonnet → Claude MCP sonnet（AGY Claude 降额时）",
+      "name": "13. 文本书写/翻译"
+    },
+    {
+      "domain": "创作多模态",
+      "easy": "Hydrogen / image-generator / gemini-api",
+      "hard": "Neon 统筹理解与策划 + Opus 5.5/Sonnet 润色脚本 + gemini-api 生成",
+      "id": "multimodal",
+      "medium": "Neon（多模态强）+ gemini-api/mineru",
+      "name": "14. 多模态/音视频"
+    }
+  ],
+  "write_guard": {
+    "mode": "audit_large_code",
+    "max_direct_code_lines": 80,
+    "code_extensions": [
+      ".py",
+      ".ts",
+      ".tsx",
+      ".js",
+      ".jsx",
+      ".go",
+      ".rs",
+      ".java",
+      ".kt",
+      ".c",
+      ".cpp",
+      ".h",
+      ".hpp",
+      ".cs",
+      ".php",
+      ".rb",
+      ".swift",
+      ".vue",
+      ".svelte"
+    ],
+    "allow_path_substrings": [
+      ".gemini",
+      ".agents",
+      ".codex",
+      "goldenfish.md",
+      "pm.md",
+      "agents.md",
+      "gemini.md",
+      "readme.md"
+    ]
+  },
+  "quota_thresholds": {
+    "codex": {
+      "enabled": false,
+      "warn_used_percent": 80,
+      "stop_used_percent": 95,
+      "min_remaining_usd": 30,
+      "daily_budget_usd": 0,
+      "warn_fallback_model": "gpt-6.1-sol",
+      "warn_fallback_effort": "medium",
+      "stop_fallback_model": "Gemini 4 Hydrogen"
+    },
+    "agy_gemini": {
+      "status": "normal",
+      "min_remaining_5h_percent": 10,
+      "min_remaining_7d_percent": 10,
+      "fallback_model": "gpt-6.2-sol",
+      "fallback_review_model": "gpt-6.2-astra"
+    },
+    "agy_claude": {
+      "status": "normal",
+      "min_remaining_5h_percent": 10,
+      "min_remaining_7d_percent": 10,
+      "fallback_model": "claude-sonnet-5-5 (claude MCP)",
+      "fallback_review_model": "gpt-6.2-astra"
+    }
+  },
+  "review_gate": {
+    "enabled": true,
+    "max_auto_fix_rounds": 3
+  }
+}

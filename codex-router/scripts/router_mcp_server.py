@@ -1,0 +1,636 @@
+"""Zero-dependency stdio MCP server + MCP App for the codex-router plugin."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PLUGIN_ROOT = SCRIPT_DIR.parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from codex_discovery import (  # noqa: E402
+    _build_auth_headers, _claude_settings, _public_text, _read_provider_config,
+    discover_claude_models, discover_codex_models, fetch_codex_quota, fetch_sub2api_quota,
+    redact_payload, redact_secrets,
+)
+from router_runtime import mapping  # noqa: E402
+from traffic_analytics import collect_traffic_snapshot  # noqa: E402
+
+SERVER_INFO = {"name": "codex-router-mcp", "version": "2.0.0"}
+CONFIG_UI_URI = "ui://codex-router/configurator.html"
+MIME_MCP_APP = "text/html;profile=mcp-app"
+POLICY_PATH = PLUGIN_ROOT / "routing_policy.json"
+AGENTS_MD_PATH = PLUGIN_ROOT / "rules" / "AGENTS.md"
+UI_HTML_PATH = PLUGIN_ROOT / "ui" / "configurator.html"
+
+_STDOUT_LOCK = threading.Lock()
+_POLICY_LOCK = threading.Lock()
+_DISCOVERY_LOCK = threading.Lock()
+_QUOTA_LOCK = threading.Lock()
+_DISCOVERY_TTL_SECONDS = 60
+_QUOTA_RETRY_SECONDS = 10
+_app_discovery: tuple[float, dict[str, Any]] | None = None
+_quota_retry: tuple[float, dict[str, Any]] | None = None
+
+
+REVIEW_PRINCIPLES = (
+    "**所有计划 / 方案类任务双盲提案（Neon + Opus 综合定稿）**：不分难度，按精准触发场景第 1 条执行。"
+    "**评审只读**：异构评审者 Astra 检查实际 diff、验收条件与测试结果，不改文件、不自行修复。",
+    "**审查工具断网**：审查仅使用本地材料；禁止评审沙箱的工具联网，不影响宿主连接模型端点。",
+    "**无密钥**：不要把密钥、凭据文件或带有凭据的诊断输出交给评审；由部署环境隔离审查工作区与凭据。",
+    "**只报实质阻断**：首行输出 [VERDICT:PASS] 或 [VERDICT:BLOCK]。Bug、资金错误、数据丢失、越权、安全漏洞、契约破坏或测试失败可阻断；命名和样式只提建议。",
+)
+
+
+RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": CONFIG_UI_URI,
+        "name": "Model Router",
+        "description": "Four-pool Live Router Observability Monitor with live streams, shared Sub2API quota, usage, work history, and active rules.",
+        "mimeType": MIME_MCP_APP,
+        "_meta": {"ui": {"prefersBorder": False}},
+    }
+]
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "router_open_configurator",
+        "description": "Open Model Router, the read-only Live Router Observability Monitor for all four pools.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {
+            "ui": {"resourceUri": CONFIG_UI_URI},
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {"type": "aux_pane", "title": "Model Router"},
+                    {"type": "global", "title": "Model Router"},
+                ]
+            },
+        },
+    },
+    {
+        "name": "router_get_config",
+        "description": "Read current codex-router policy (5 Hook gears, 14×3 task routing matrix, write_guard) and live discovered Codex models.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {"ui": {"visibility": ["model"]}},
+    },
+    {
+        "name": "router_refresh_models",
+        "description": "Query live Codex / Sub2API models via antigravity-codex-mcp & ~/.codex/config.toml and optionally sync non-legacy models into routing_policy.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sync_allowed": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, update allowed_models and pools.codex.models with newly discovered non-legacy Codex models.",
+                }
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
+        "_meta": {"ui": {"visibility": ["model"]}},
+    },
+    {
+        "name": "router_update_routing",
+        "description": "Update Hook gears (FAST/WORK/HEAVY/REVIEW/DEEP), task_matrix rows, allowed_models, or write_guard, then save routing_policy.json and regenerate rules/AGENTS.md.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pools": {"type": "object", "description": "Optional updates to agy_gemini / agy_claude model lists."},
+                "roles": {"type": "object", "description": "3-pool role assignments (planner/reviewer/coder/fast_local/writer_ui -> {primary, fallback})."},
+                "tiers": {"type": "object", "description": "Partial or full map of tier name -> {model, reasoning_effort, fallback}."},
+                "task_matrix": {"type": "array", "description": "Optional replacement or partial rows (matched by id) for the 14×3 task matrix."},
+                "allowed_models": {"type": "array", "items": {"type": "string"}},
+                "write_guard": {"type": "object", "description": "Partial update for write_guard (mode: off|audit_large_code|strict, max_direct_code_lines: int)."},
+                "quota_thresholds": {"type": "object", "description": "Quota thresholds & failover targets for codex, agy_gemini, and agy_claude."},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {"ui": {"visibility": ["model"]}},
+    },
+    {
+        "name": "router_app_get_state",
+        "description": "App-only: fetch full routing policy and live Codex model discovery state.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "router_app_refresh_models",
+        "description": "App-only: refresh live Codex models from Sub2API / antigravity-codex-mcp.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"sync_allowed": {"type": "boolean", "default": False}},
+            "additionalProperties": False,
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "router_app_get_overview",
+        "description": "App-only: read Sub2API quota and per-key usage, four-pool traffic and live streams, active routing rules, and model discovery.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "range": {"type": "string", "enum": ["today", "7d", "all"], "default": "7d"},
+                "force_quota": {"type": "boolean", "default": False},
+                "conversation_id": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "router_get_traffic",
+        "description": "Get multi-model token traffic breakdown (AGY Gemini, AGY Claude, Codex MCP, Claude MCP) and step-by-step reasoning trace for a conversation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "range": {"type": "string", "enum": ["today", "7d", "all"], "default": "7d"},
+                "conversation_id": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {"ui": {"visibility": ["model"]}},
+    },
+    {
+        "name": "router_app_get_traffic",
+        "description": "App-only: fetch multi-model token traffic bar chart data, step-by-step reasoning trace, and Hook audit events.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "range": {"type": "string", "enum": ["today", "7d", "all"], "default": "7d"},
+                "conversation_id": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+]
+
+
+def _write_stdout(obj: dict[str, Any]) -> None:
+    raw = json.dumps(obj, ensure_ascii=False) + "\n"
+    with _STDOUT_LOCK:
+        sys.stdout.buffer.write(raw.encode("utf-8"))
+        sys.stdout.buffer.flush()
+
+
+def _load_policy() -> dict[str, Any]:
+    with _POLICY_LOCK:
+        return json.loads(POLICY_PATH.read_text(encoding="utf-8"))
+
+
+def _render_agents_md(policy: dict[str, Any]) -> str:
+    tiers = policy.get("tiers") or {}
+    roles = policy.get("roles") or {}
+    pools = policy.get("pools") or {}
+    matrix = policy.get("task_matrix") or []
+    allowed = policy.get("allowed_models") or []
+    guard = policy.get("write_guard") or {}
+    gemini_models = (pools.get("agy_gemini") or {}).get("models") or ["Gemini 4 Carbon", "Gemini 4 Neon", "Gemini 4 Hydrogen"]
+    claude_models = (pools.get("agy_claude") or {}).get("models") or ["Claude Opus 5.5", "Claude Sonnet"]
+
+    claude_mcp_models = (pools.get("claude_mcp") or {}).get("models") or []
+    review_gate = policy.get("review_gate") or {}
+
+    def fmt_tier(key: str) -> str:
+        t = tiers.get(key) or {}
+        return f"`{t.get('model', 'gpt-6.2-sol')} / {t.get('reasoning_effort', 'medium')}`"
+
+    lines = [
+        "# 4-Pool Fine-Grained Model Router (14 Task Types × 3 Difficulties)",
+        "",
+        "Coordinate tasks across **four model pools** for best cost-efficiency, quota balance, and **heterogeneous strong-model approval (异构审批)**:",
+        "",
+        f"- **Pool A — AGY Gemini**: {', '.join(f'`{m}`' for m in gemini_models)}",
+        f"- **Pool B — AGY Claude**: {', '.join(f'`{m}`' for m in claude_models)}",
+        f"- **Pool C — Codex CLI**: Allowed models: {', '.join(f'`{m}`' for m in allowed)} (or user-configured Codex CLI models). **Never use legacy `gpt-5.6-*`, `gpt-5.5`, or `gpt-6-luna`.**",
+        f"- **Pool D — Claude Code CLI**: {', '.join(f'`{m}`' for m in claude_mcp_models)} (or user-configured Claude Code models via official subscription or custom provider).",
+        "",
+    ]
+    if roles:
+        lines.extend([
+            "## 0. Active 4-Pool Role Assignments",
+            "",
+            "| Role | Primary Model | Fallback Model |",
+            "| :--- | :--- | :--- |",
+        ])
+        for r in roles.values():
+            if isinstance(r, dict):
+                lines.append(f"| **{r.get('label', '')}** | `{r.get('primary', '')}` | `{r.get('fallback', '')}` |")
+        lines.append("")
+
+    lines.extend([
+        "## 0.5 Khazix 四原则",
+        "",
+        *(f"{index}. {principle}" for index, principle in enumerate(REVIEW_PRINCIPLES, 1)),
+        "",
+        "只读、断网和密钥隔离依赖审查沙箱配置；路由 Hook 不替代这些权限限制。",
+        "",
+        "## 0.6 Execution and Review Gate",
+        "",
+        "- For medium/hard coding, explicitly delegate to the `codex` MCP with a route tag. Prefer `codex_start_task` / `codex_task_status` for long jobs. For writing/UI, use AGY Claude or the `claude` MCP; use `claude_start_task` / `claude_task_status` for long edits.",
+        "- After any tracked source change, call `codex_ask` with `[ROUTE:REVIEW]` (or `[ROUTE:DEEP]`) for the first review. Include the current diff scope, requirements and test results. PreToolUse injects the verdict contract; PostToolUse records the result; Stop reopens a pending or blocked turn.",
+        "- **Re-review Cache Reuse**. Starting with round 2, Astra re-reviews MUST reuse the previous Astra `thread_id` "
+        "(`codex_ask(..., thread_id=...)` or `codex_start_task(..., thread_id=...)`). "
+        "Send only the incremental diff or changed points since the previous review.",
+        "- Use `wait_sec` (for example, 60 to 120 seconds) on `codex_task_status` and `claude_task_status` "
+        "to reduce polling. Reuse `session_id` on `claude_ask` and `claude_run_task` for follow-ups "
+        "to reduce cold-start token overhead.",
+        f"- Gate: `enabled={review_gate.get('enabled', True)}`, at most {review_gate.get('max_auto_fix_rounds', 3)} blocking review rounds or 6 Stop continuations per turn before escalation. Do not send user-facing intermediate fix/review reports. Do not claim PASS when the fuse or safety valve prevents approval.",
+        "",
+        '### Claude Opus (`claude` MCP `model="opus"`) 精准触发场景',
+        "",
+        '1. **所有计划 / 方案类任务双盲提案（Neon + Opus 综合定稿）**：凡提示词包含做计划、出方案、规划、架构、设计（如架构设计）或 plan 等意图时，'
+        '不分任务类别或难度，优先执行本流程。Gemini `Neon` 独立拟定方案 A，同时新开无历史上下文的 `claude_ask(model="opus")`'
+        '（**严禁附带方案 A 草稿，仅传原始需求与代码现状**）独立输出方案 B；随后将方案 A 与方案 B 汇总回传给 `claude_ask(model="opus")`'
+        '（复用该次 `session_id` 命中 Cache）进行对比取舍，**由 Opus 产出最终定稿方案**。',
+        '2. **复杂前端设计系统 / 高审美页面（Hard 档）**：普通前端用 `sonnet`，涉及整套视觉风格重构、复杂交互动效时优先 AGY `Opus 5.5`（降额或需独立上下文调 `claude_run_task(model="opus")` / `claude_start_task(model="opus")`）。',
+        '3. **高危模块跨厂终审**：涉及资金、数据迁移、权限安全的核心改动，在 `gpt-6.2-astra` 初审 `[VERDICT:PASS]` 后，追加一次 `claude_ask(model="opus")` 跨厂终审，补齐单厂盲区。',
+        "",
+        "## 1. Task Type × Difficulty Routing Matrix",
+        "",
+        "| Domain | Task Type | 简单 (Easy) | 中等 (Medium) | 困难 (Hard — Plan + Heterogeneous Review) |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+    ])
+    for row in matrix:
+        lines.append(
+            f"| **{row.get('domain', '')}** | **{row.get('name', '')}** | {row.get('easy', '')} | {row.get('medium', '')} | {row.get('hard', '')} |"
+        )
+
+    lines.extend([
+        "",
+        "## 2. Hard Hook Gears & Heterogeneous Approval",
+        "",
+        "- **5 Codex Hook Gears (`PreToolUse`)**: Always prefix Codex prompts with:",
+        f"  - `[ROUTE:FAST]` → {fmt_tier('FAST')}",
+        f"  - `[ROUTE:WORK]` → {fmt_tier('WORK')}",
+        f"  - `[ROUTE:HEAVY]` → {fmt_tier('HEAVY')}",
+        f"  - `[ROUTE:REVIEW]` → {fmt_tier('REVIEW')}",
+        f"  - `[ROUTE:DEEP]` → {fmt_tier('DEEP')}",
+        f"- **Write Guard**: mode=`{guard.get('mode', 'audit_large_code')}`, threshold=`{guard.get('max_direct_code_lines', 80)}` lines.",
+        "- **No Self-Approval**: Never let the authoring model approve its own high-stakes output; use `gpt-6.2-astra` (`codex_ask [ROUTE:REVIEW]`) as frontline code diff reviewer for `gpt-6.2-sol`, and reserve `Neon` / `Opus 5.5` (prefer fresh short chats for `Opus 5.5` on Pro plans) for architecture & global sign-off.",
+        "- **Quota Fallback**: Strong pool `Neon` ⇄ `Opus 5.5` (`swarm(action=\"model\")` hot-swap with context) ⇄ `gpt-6.2-astra` → `gpt-6.2-sol (high)`; Execution pool `gpt-6.2-sol` → `gpt-6.1-sol` (omit `[ROUTE:...]` tag on manual fallback) → `Hydrogen` / `Sonnet`.",
+        "- **Workspace Safety & Visibility**: Never edit the same `cwd` concurrently while Codex runs; inspect `changed_files`/`diff_stat` and always report model pool, model name, `reasoning_effort`, and `thread_id`. Read `codex-orchestration` skill for full details.",
+    ])
+    qt = policy.get("quota_thresholds") or {}
+    cqt = qt.get("codex") or {}
+    gqt = qt.get("agy_gemini") or {}
+    clqt = qt.get("agy_claude") or {}
+    lines.extend([
+        "",
+        "## 2.5 Quota Thresholds & Auto-Failover",
+        "",
+        f"- **Shared CLI Quota Guard** (`enabled={cqt.get('enabled', False)}` by default, optional for custom API providers): warn at `{cqt.get('warn_used_percent', 80)}%` → non-review Codex calls downgrade to `{cqt.get('warn_fallback_model', 'gpt-6.1-sol')}/{cqt.get('warn_fallback_effort', 'medium')}`; stop at `{cqt.get('stop_used_percent', 95)}%` or remaining `<= ${cqt.get('min_remaining_usd', 30)}` → switch to `{cqt.get('stop_fallback_model', 'Gemini 4 Hydrogen')}`.",
+        f"- **AGY Gemini Pool**: status=`{gqt.get('status', 'normal')}`, trigger=`5h <= {gqt.get('min_remaining_5h_percent', 10)}% OR 7d <= {gqt.get('min_remaining_7d_percent', 10)}%` remaining → fallback=`{gqt.get('fallback_model', 'gpt-6.2-sol')}` / review=`{gqt.get('fallback_review_model', 'gpt-6.2-astra')}`.",
+        f"- **AGY Claude Pool**: status=`{clqt.get('status', 'normal')}`, trigger=`5h <= {clqt.get('min_remaining_5h_percent', 10)}% OR 7d <= {clqt.get('min_remaining_7d_percent', 10)}%` remaining → fallback=`{clqt.get('fallback_model', 'claude-sonnet-5-5 (claude MCP)')}` / review=`{clqt.get('fallback_review_model', 'gpt-6.2-astra')}`.",
+    ])
+    for pname, pcfg in (("AGY Gemini", gqt), ("AGY Claude", clqt)):
+        st = str(pcfg.get("status") or "normal").lower()
+        if st in ("low_quota", "warn", "exhausted"):
+            fb_main = pcfg.get("fallback_model", "gpt-6.2-sol")
+            fb_rev = pcfg.get("fallback_review_model", "gpt-6.2-astra")
+            lines.append(
+                f"> [!IMPORTANT]\n> **{pname} 池已处于 `{st}`（5h/7d 剩余 ≤ {pcfg.get('min_remaining_5h_percent', 10)}% 切流模式）**："
+                f"按 `14×3` Rules 区分轻重任务并切流："
+                f"**原池任务**→ `{fb_main}`；"
+                f"**重型架构、疑难分析、安全审计与异构审批**（`[ROUTE:REVIEW]` / `[ROUTE:DEEP]`）→ `{fb_rev}`。"
+                "仅 AGY Gemini 降额时，`Write Guard` 自动升级为 `strict`。"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _save_policy_and_sync(updates: dict[str, Any]) -> dict[str, Any]:
+    with _POLICY_LOCK:
+        policy = json.loads(POLICY_PATH.read_text(encoding="utf-8"))
+
+        if isinstance(updates.get("pools"), dict):
+            pools = policy.setdefault("pools", {})
+            for pk in ("agy_gemini", "agy_claude"):
+                pv = updates["pools"].get(pk)
+                if isinstance(pv, dict) and isinstance(pv.get("models"), list):
+                    cleaned_pool = [str(m).strip() for m in pv["models"] if str(m).strip()]
+                    if cleaned_pool:
+                        pools.setdefault(pk, {})["models"] = cleaned_pool
+
+        if isinstance(updates.get("roles"), dict):
+            roles = policy.setdefault("roles", {})
+            for rk, rv in updates["roles"].items():
+                if isinstance(rv, dict):
+                    cur = dict(roles.get(rk) or {})
+                    for f in ("label", "primary", "fallback"):
+                        if rv.get(f):
+                            cur[f] = str(rv[f]).strip()
+                    roles[rk] = cur
+
+        if isinstance(updates.get("allowed_models"), list) and updates["allowed_models"]:
+            cleaned = [str(m).strip() for m in updates["allowed_models"] if str(m).strip()]
+            if cleaned:
+                policy["allowed_models"] = cleaned
+                policy.setdefault("pools", {}).setdefault("codex", {})["models"] = cleaned
+
+        if isinstance(updates.get("tiers"), dict):
+            tiers = policy.setdefault("tiers", {})
+            for key, val in updates["tiers"].items():
+                if isinstance(val, dict):
+                    k = str(key).upper()
+                    existing = dict(tiers.get(k) or {})
+                    if val.get("model"):
+                        existing["model"] = str(val["model"]).strip()
+                    if val.get("reasoning_effort"):
+                        existing["reasoning_effort"] = str(val["reasoning_effort"]).strip().lower()
+                    if isinstance(val.get("fallback"), list):
+                        existing["fallback"] = [str(x).strip() for x in val["fallback"] if str(x).strip()]
+                    tiers[k] = existing
+            # Keep T1/T2/T3 aliases synced with FAST/WORK/REVIEW
+            for alias, target in (("T1", "FAST"), ("T2", "WORK"), ("T3", "REVIEW")):
+                if target in tiers:
+                    tiers[alias] = dict(tiers[target])
+            # Sync tool_defaults with WORK/HEAVY/REVIEW
+            td = policy.setdefault("tool_defaults", {})
+            if "WORK" in tiers:
+                td["codex_run_task"] = {"model": tiers["WORK"]["model"], "reasoning_effort": tiers["WORK"]["reasoning_effort"]}
+            if "HEAVY" in tiers:
+                td["codex_start_task"] = {"model": tiers["HEAVY"]["model"], "reasoning_effort": tiers["HEAVY"]["reasoning_effort"]}
+            if "REVIEW" in tiers:
+                td["codex_ask"] = {"model": tiers["REVIEW"]["model"], "reasoning_effort": tiers["REVIEW"]["reasoning_effort"]}
+
+        if isinstance(updates.get("task_matrix"), list) and updates["task_matrix"]:
+            incoming = updates["task_matrix"]
+            if len(incoming) == len(policy.get("task_matrix") or []):
+                policy["task_matrix"] = incoming
+            else:
+                by_id = {str(r.get("id")): r for r in (policy.get("task_matrix") or []) if isinstance(r, dict)}
+                for patch in incoming:
+                    if isinstance(patch, dict) and str(patch.get("id")) in by_id:
+                        by_id[str(patch["id"])].update(patch)
+                policy["task_matrix"] = list(by_id.values())
+
+        if isinstance(updates.get("write_guard"), dict):
+            wg = policy.setdefault("write_guard", {})
+            for k in ("mode", "max_direct_code_lines"):
+                if k in updates["write_guard"]:
+                    wg[k] = updates["write_guard"][k]
+
+        if isinstance(updates.get("quota_thresholds"), dict):
+            qt = policy.setdefault("quota_thresholds", {})
+            for pool_key in ("codex", "agy_gemini", "agy_claude"):
+                pv = updates["quota_thresholds"].get(pool_key)
+                if isinstance(pv, dict):
+                    cur = dict(qt.get(pool_key) or {})
+                    cur.update(pv)
+                    qt[pool_key] = cur
+
+        POLICY_PATH.write_text(json.dumps(policy, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        AGENTS_MD_PATH.parent.mkdir(parents=True, exist_ok=True)
+        AGENTS_MD_PATH.write_text(_render_agents_md(policy), encoding="utf-8")
+        return policy
+
+
+def _build_state(force_quota: bool = False, *, app: bool = False) -> dict[str, Any]:
+    return {
+        "policy": _load_policy(),
+        "discovery": _get_app_discovery()["codex"] if app else discover_codex_models(),
+        "quota": fetch_codex_quota(force=force_quota),
+        "traffic": collect_traffic_snapshot("7d"),
+        "policy_path": str(POLICY_PATH),
+        "agents_md_path": str(AGENTS_MD_PATH),
+    }
+
+
+def _get_app_discovery(force: bool = False) -> dict[str, Any]:
+    global _app_discovery
+    with _DISCOVERY_LOCK:
+        if not force and _app_discovery and time.monotonic() - _app_discovery[0] < _DISCOVERY_TTL_SECONDS:
+            return _app_discovery[1]
+
+        codex = discover_codex_models()
+        claude = discover_claude_models()
+        # Allowlist display fields and scrub configured credentials even if a provider echoes them.
+        headers = _build_auth_headers(_read_provider_config())
+        _, claude_env = _claude_settings()
+        secrets = {value for key, value in headers.items() if key.lower() != "user-agent"}
+        secrets.update(value.split(" ", 1)[-1] for value in tuple(secrets))
+        for key in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"):
+            secrets.update((str(claude_env.get(key) or ""), os.environ.get(key, "")))
+
+        def public(value: Any) -> str:
+            return redact_secrets(_public_text(value, secrets), secrets=secrets)
+
+        public_codex = {key: public(codex.get(key)) for key in (
+            "provider_name", "default_model", "default_reasoning_effort",
+        )}
+        for key in ("live_models", "recommended_models", "legacy_models"):
+            models = codex.get(key)
+            public_codex[key] = [text for model in models if (text := public(model))] if isinstance(models, list) else []
+        public_claude = {
+            "top_model": public(claude.get("top_model")),
+            "aliases": {
+                alias: {field: public(mapping(details).get(field)) for field in ("name", "model")}
+                for alias, details in mapping(claude.get("aliases")).items()
+                if alias in ("sonnet", "opus", "fable", "haiku")
+            },
+        }
+        result = {"codex": public_codex, "claude": public_claude}
+        _app_discovery = (time.monotonic(), result)
+        return result
+
+
+def _get_overview_quota(force: bool) -> dict[str, Any]:
+    global _quota_retry
+    with _QUOTA_LOCK:
+        # The provider helper already caches successful responses. Back off after a
+        # failed refresh so live polling does not continuously retry an offline provider.
+        if not force and _quota_retry and time.monotonic() < _quota_retry[0]:
+            return _quota_retry[1]
+        quota = fetch_sub2api_quota(force=force)
+        _quota_retry = (time.monotonic() + _QUOTA_RETRY_SECONDS, quota) if quota.get("error") else None
+        return quota
+
+
+def _build_overview(range_key: str = "7d", force_quota: bool = False,
+                    conversation_id: str | None = None) -> dict[str, Any]:
+    quota = _get_overview_quota(force_quota)
+    discovery = _get_app_discovery()
+    traffic = collect_traffic_snapshot(range_key=range_key, conversation_id=conversation_id)
+    today = traffic if range_key == "today" else collect_traffic_snapshot(range_key="today", max_trace_steps=0)
+    traffic["today_total_tokens"] = today["summary"]["total_tokens"]
+    traffic["review_gate"] = traffic["live_activity"]["review_gate"]
+    return {
+        "quota": quota,
+        "traffic": redact_payload(traffic),
+        "policy": _load_policy(),
+        "discovery": discovery,
+        "review_principles": [principle.replace("**", "") for principle in REVIEW_PRINCIPLES],
+    }
+
+
+def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name == "router_open_configurator":
+        return _build_overview(range_key="7d")
+
+    if name == "router_app_get_overview":
+        return _build_overview(
+            range_key=str(args.get("range") or "7d"),
+            force_quota=args.get("force_quota") is True,
+            conversation_id=str(args.get("conversation_id") or "").strip() or None,
+        )
+
+    if name in ("router_get_config", "router_app_get_state"):
+        return _build_state(app=name == "router_app_get_state")
+
+    if name in ("router_get_traffic", "router_app_get_traffic"):
+        rng = str(args.get("range") or "7d")
+        cid = str(args.get("conversation_id") or "").strip() or None
+        return collect_traffic_snapshot(range_key=rng, conversation_id=cid)
+
+    if name in ("router_refresh_models", "router_app_refresh_models"):
+        disc = _get_app_discovery(force=True)["codex"] if name == "router_app_refresh_models" else discover_codex_models()
+        quota = fetch_codex_quota(force=True)
+        sync_requested = name == "router_refresh_models" and bool(args.get("sync_allowed", False))
+        if sync_requested and disc.get("recommended_models"):
+            _save_policy_and_sync({"allowed_models": disc["recommended_models"]})
+        return {
+            "policy": _load_policy(),
+            "discovery": disc,
+            "quota": quota,
+            "traffic": collect_traffic_snapshot("7d"),
+            "synced": sync_requested,
+        }
+
+    if name == "router_update_routing":
+        saved = _save_policy_and_sync(args)
+        return {
+            "saved": True,
+            "policy": saved,
+            "discovery": discover_codex_models(),
+            "quota": fetch_codex_quota(force=False),
+        }
+
+    raise LookupError(f"Unknown tool: {name}")
+
+
+def _format_output(name: str, data: dict[str, Any]) -> str:
+    if name in ("router_open_configurator", "router_app_get_overview"):
+        return "[Model Router · Live Router Observability Monitor]\n" + json.dumps(data, ensure_ascii=False)
+    policy = data.get("policy") or {}
+    disc = data.get("discovery") or {}
+    quota = data.get("quota") or {}
+    tiers = policy.get("tiers") or {}
+    gear_str = ", ".join(
+        f"{k}={tiers[k]['model']}/{tiers[k]['reasoning_effort']}"
+        for k in ("FAST", "WORK", "HEAVY", "REVIEW", "DEEP")
+        if k in tiers
+    )
+    q_str = f" | Codex Bal: ${quota['remaining_usd']}" if quota.get("available") and quota.get("remaining_usd") is not None else ""
+    prefix = (
+        f"[Codex Router | Provider: {disc.get('provider_name', '?')} | "
+        f"Live Codex Models: {len(disc.get('live_models') or [])}{q_str} | "
+        f"Gears: {gear_str}]"
+    )
+    return prefix + "\n" + json.dumps(data, ensure_ascii=False)
+
+
+def handle_message(message: dict[str, Any]) -> dict[str, Any]:
+    method = message.get("method")
+    params = message.get("params") or {}
+
+    if method == "initialize":
+        return {
+            "protocolVersion": params.get("protocolVersion", "2025-03-26"),
+            "capabilities": {"tools": {}, "resources": {}},
+            "serverInfo": SERVER_INFO,
+        }
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": TOOLS}
+    if method == "resources/list":
+        return {"resources": RESOURCES}
+    if method == "resources/read":
+        uri = params.get("uri")
+        if uri != CONFIG_UI_URI:
+            raise ValueError(f"Unknown resource URI: {uri}")
+        html = UI_HTML_PATH.read_text(encoding="utf-8")
+        return {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": MIME_MCP_APP,
+                    "text": html,
+                    "_meta": {"ui": {"prefersBorder": False}},
+                }
+            ]
+        }
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if not isinstance(name, str) or not isinstance(args, dict):
+            raise ValueError("Invalid tools/call parameters.")
+        try:
+            data = _call_tool(name, args)
+            return {
+                "content": [{"type": "text", "text": _format_output(name, data)}],
+                "structuredContent": data,
+            }
+        except Exception as exc:
+            message = str(exc)
+            if name in {"router_open_configurator", "router_app_get_overview", "router_app_get_state", "router_app_refresh_models"}:
+                message = "Model Router could not load the requested monitor data."
+            return {"isError": True, "content": [{"type": "text", "text": message}]}
+
+    raise LookupError(f"Unknown MCP method: {method}")
+
+
+def _dispatch(message: dict[str, Any]) -> None:
+    reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
+    try:
+        reply["result"] = handle_message(message)
+    except LookupError as exc:
+        reply["error"] = {"code": -32601, "message": str(exc)}
+    except ValueError as exc:
+        reply["error"] = {"code": -32602, "message": str(exc)}
+    except Exception as exc:
+        reply["error"] = {"code": -32603, "message": f"CodexRouterMCP error: {exc}"}
+    _write_stdout(reply)
+
+
+def main() -> int:
+    if "--doctor" in sys.argv[1:]:
+        sys.stdout.buffer.write((json.dumps(_build_overview(), ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        return 0
+
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="router-mcp") as pool:
+        for raw_line in sys.stdin.buffer:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                message = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                _write_stdout({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON."}})
+                continue
+            if not isinstance(message, dict) or "id" not in message:
+                continue
+            if message.get("method") == "tools/call":
+                pool.submit(_dispatch, message)
+            else:
+                _dispatch(message)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

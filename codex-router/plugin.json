@@ -1,0 +1,11 @@
+{
+  "name": "codex-router",
+  "displayName": "Codex Model Router",
+  "version": "2.0.0",
+  "description": "Four-pool Live Router Observability Monitor for AGY Gemini, AGY Claude, Codex MCP, and Claude MCP, with live reasoning, output and command streams, provider balance and per-key usage, token statistics, a model work timeline, and read-only active routing rules.",
+  "suggestedPrompts": [
+    "打开 Model Router，查看四池实时路由、模型思考与执行流和 Astra 审查状态。",
+    "查看当前 Codex 与 Claude Code CLI 的配额与用量统计。",
+    "在 Model Router 查看近 7 天的各模型 Token 消耗、工作时间线和当前生效的路由规则。"
+  ]
+}

@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime state & telemetry
+*state.json
+*active.json
+*.jsonl
+live_router_state.lock
+
+# Environment & secrets
+.env
+.env.*
+*.key
+*.pem
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local workspace memory & personal snapshots (not for sharing)
+goldenfish*.md
+config-snapshots/
+

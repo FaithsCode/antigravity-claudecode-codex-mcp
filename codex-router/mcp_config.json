@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "router": {
+      "command": "python",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/router_mcp_server.py"
+      ],
+      "env": {},
+      "enabled": true,
+      "tools": {
+        "router_open_configurator": { "approval_mode": "approve" },
+        "router_get_config": { "approval_mode": "approve" },
+        "router_refresh_models": { "approval_mode": "approve" },
+        "router_update_routing": { "approval_mode": "approve" },
+        "router_app_get_state": { "approval_mode": "approve" },
+        "router_app_refresh_models": { "approval_mode": "approve" },
+        "router_app_get_overview": { "approval_mode": "approve" },
+        "router_get_traffic": { "approval_mode": "approve" },
+        "router_app_get_traffic": { "approval_mode": "approve" }
+      }
+    }
+  }
+}

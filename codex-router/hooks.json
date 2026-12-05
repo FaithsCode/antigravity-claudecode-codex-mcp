@@ -1,0 +1,40 @@
+{
+  "codex-model-router": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": ".*codex.*|.*claude.*|call_mcp_tool|mcp_tool|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./scripts/codex_router_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*codex.*|.*claude.*|call_mcp_tool|mcp_tool|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./scripts/review_gate_hook.py --event PostToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./scripts/review_gate_hook.py --event Stop",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

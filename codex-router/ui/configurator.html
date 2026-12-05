@@ -1,0 +1,635 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-BO6QTYp7tYKcQVAWNrBXwx3Bu1c2MYE3PLzLjBS6EXQ='; style-src 'sha256-/0vdmUdZJ0sJgKlQABUA2DtQsx3jEPb/1mkneSvHSww='; base-uri 'none'; form-action 'none'">
+<title>Model Router</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --canvas: var(--color-background-primary, light-dark(#f3f6fa, #10131b));
+    --surface: var(--color-background-secondary, light-dark(#fff, #171d28));
+    --subtle: var(--color-background-tertiary, light-dark(#eaf0f7, #202938));
+    --ink: var(--color-text-primary, light-dark(#172539, #edf2fb));
+    --muted: var(--color-text-secondary, light-dark(#526478, #aebbcf));
+    --line: var(--color-border-primary, light-dark(#d3dde9, #344156));
+    --green: light-dark(#117756, #6de4bc);
+    --blue: light-dark(#255bbd, #91b9ff);
+    --amber: light-dark(#a64c20, #ffb187);
+    --purple: light-dark(#723f99, #c9a1ee);
+    --mono: ui-monospace, Consolas, monospace;
+  }
+  :root[data-theme="dark"] { color-scheme: dark; }
+  :root[data-theme="light"] { color-scheme: light; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--canvas); color: var(--ink); font: 14px/1.5 var(--font-sans, system-ui, sans-serif); }
+  main { max-width: 1500px; margin: auto; padding: clamp(10px, 2.5vw, 30px); }
+  h1, h2, h3, p { margin: 0; }
+  h2 { font-size: 1.12rem; }
+  h3 { font-size: .92rem; }
+  button, summary { font: inherit; color: inherit; cursor: pointer; }
+  button { border: 1px solid var(--line); background: var(--surface); border-radius: 8px; padding: .4rem .65rem; }
+  button:hover, summary:hover { color: var(--blue); }
+  :focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+  button:disabled { cursor: wait; opacity: .65; }
+  button[aria-pressed="true"] { border-color: var(--blue); color: var(--blue); background: color-mix(in srgb, var(--blue) 9%, var(--surface)); }
+  time, .number, td.numeric { font-variant-numeric: tabular-nums; }
+  .muted, .empty { color: var(--muted); }
+  .empty { padding: .7rem 0; }
+  .panel, .beacon { border: 1px solid var(--line); background: var(--surface); border-radius: 16px; min-width: 0; }
+  .beacon { overflow: hidden; }
+  .beacon-toggle { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem .9rem; padding: .85rem 1rem; width: 100%; border: 0; border-radius: 0; background: transparent; text-align: left; }
+  .brand { display: flex; align-items: center; gap: .65rem; font-size: 1rem; font-weight: 750; }
+  .status { display: inline-flex; align-items: center; gap: .55rem; font-weight: 700; color: var(--green); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: currentColor; box-shadow: 0 0 0 4px color-mix(in srgb, currentColor 20%, transparent); animation: breathe 2.4s ease-in-out infinite; }
+  .beacon.running .status { color: var(--blue); }
+  .badge { display: inline-flex; align-items: center; gap: .3rem; padding: .18rem .52rem; border-radius: 999px; background: var(--subtle); color: var(--muted); font-size: .78rem; font-weight: 650; overflow-wrap: anywhere; }
+  .badge.pass { color: var(--green); background: color-mix(in srgb, var(--green) 10%, var(--surface)); }
+  .badge.block { color: var(--amber); background: color-mix(in srgb, var(--amber) 12%, var(--surface)); }
+  .beacon .badge.block { animation: breathe 1.6s ease-in-out infinite; }
+  .chevron { display: inline-block; width: 8px; height: 8px; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; rotate: -45deg; transition: rotate .2s; }
+  .beacon-toggle > .chevron { margin-left: auto; }
+  [aria-expanded="true"] > .chevron, details[open] > summary .chevron { rotate: 45deg; }
+  .pipeline { padding: .65rem 1rem .9rem; border-top: 1px solid var(--line); background: linear-gradient(110deg, color-mix(in srgb, var(--blue) 7%, var(--surface)), var(--surface)); }
+  .route { position: relative; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; text-align: center; align-items: center; }
+  .route svg { position: absolute; inset: 0; width: 100%; height: 100%; color: var(--blue); overflow: visible; }
+  .wire { stroke: currentColor; stroke-opacity: .45; fill: none; stroke-width: 1.4; vector-effect: non-scaling-stroke; }
+  .node { justify-self: center; position: relative; padding: .24rem .55rem; background: var(--surface); border: 1px solid var(--line); border-radius: 20px; font-size: .79rem; font-weight: 700; }
+  .node.current { border-color: var(--blue); color: var(--blue); }
+  .orbit { position: absolute; inset: -5px; border-radius: inherit; pointer-events: none; }
+  .orbit::after { content: ""; position: absolute; inset: 0; border-radius: inherit; border-top: 1px solid currentColor; animation: orbit 3s linear infinite; }
+  .packet { fill: currentColor; animation: packet 1.8s linear infinite, breathe .9s ease-in-out infinite; }
+  .route-caption { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem .6rem; margin-top: .7rem; }
+  .task { flex: 1 1 160px; overflow-wrap: anywhere; }
+  details > summary { display: flex; align-items: center; gap: .6rem; justify-content: space-between; list-style: none; padding: .65rem .8rem; font-weight: 650; }
+  details > summary::-webkit-details-marker { display: none; }
+  details[open] > .details-content { animation: appear .18s ease-out; }
+  .drawer { border-top: 1px solid var(--line); }
+  .drawer > summary { padding-inline: 1rem; justify-content: flex-start; flex-wrap: wrap; }
+  .drawer > summary .chevron { margin-left: auto; }
+  .drawer .details-content { padding: 0 1rem .8rem; }
+  .call { background: var(--subtle); border-radius: 10px; padding: .65rem; margin-bottom: .5rem; }
+  .call-head, .steps, .filters, .panel-head, .legend, .work-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+  .call-head .tokens { margin-left: auto; }
+  .steps { margin: .35rem 0; }
+  .terminals { display: grid; gap: .4rem; grid-template-columns: repeat(auto-fit, minmax(min(235px, 100%), 1fr)); }
+  .terminal { min-width: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--canvas); }
+  .terminal h3 { padding: .25rem .5rem; border-bottom: 1px solid var(--line); }
+  pre { margin: 0; min-height: 4.4rem; max-height: 13rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: .45rem .5rem; font: .78rem/1.45 var(--mono); scrollbar-gutter: stable; }
+  .panels { display: grid; grid-template-columns: minmax(0, .95fr) minmax(0, 1.05fr); gap: 14px; margin-top: 14px; align-items: start; }
+  .panel { padding: clamp(12px, 1.6vw, 21px); }
+  .panel-head { justify-content: space-between; margin-bottom: .75rem; }
+  .balance { display: flex; align-items: baseline; flex-wrap: wrap; gap: .35rem .75rem; }
+  .balance strong { font-size: clamp(1.85rem, 5vw, 3rem); letter-spacing: -.045em; line-height: 1.2; }
+  progress { display: block; width: 100%; height: .62rem; border: 0; border-radius: 9px; margin: .6rem 0; background: var(--subtle); accent-color: var(--green); }
+  progress.warn { accent-color: var(--amber); }
+  progress::-webkit-progress-bar { background: var(--subtle); border-radius: 9px; }
+  progress::-webkit-progress-value { border-radius: 9px; background: var(--green); }
+  progress.warn::-webkit-progress-value { background: var(--amber); }
+  .legend { justify-content: space-between; color: var(--muted); font-size: .83rem; }
+  .spend { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: .45rem; margin: .65rem 0; }
+  .keys, .pool-list { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
+  .stat { background: var(--subtle); border-radius: 9px; padding: .48rem .6rem; min-width: 0; overflow-wrap: anywhere; }
+  .stat strong { display: block; font-size: 1rem; }
+  .stat small { display: block; color: var(--muted); }
+  .pool-list { margin-bottom: .65rem; }
+  .pool-agy_gemini { color: var(--blue); }
+  .pool-agy_claude { color: var(--purple); }
+  .pool-codex { color: var(--green); }
+  .pool-claude_mcp { color: var(--amber); }
+  .filters button { font-size: .8rem; padding: .28rem .5rem; }
+  .table-scroll { max-width: 100%; overflow: auto; max-height: 25rem; }
+  table { border-collapse: collapse; width: 100%; text-align: start; font-size: .8rem; }
+  caption { text-align: start; font-weight: 700; padding-bottom: .25rem; }
+  th, td { padding: .38rem .4rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { text-align: start; color: var(--muted); background: var(--surface); }
+  thead th { position: sticky; top: 0; z-index: 1; }
+  td.numeric, th.numeric { text-align: end; white-space: nowrap; }
+  .keys > .stat { overflow-x: auto; }
+  .key-table { margin-top: .25rem; font-size: .75rem; }
+  .key-table th { background: transparent; }
+  .key-table th, .key-table td { padding: .24rem .18rem; }
+  .timeline { display: grid; gap: .45rem; padding: .15rem .2rem .15rem 0; max-height: 32rem; overflow: auto; scrollbar-gutter: stable; }
+  .work { border: 1px solid var(--line); border-radius: 10px; padding: .55rem .65rem; overflow-wrap: anywhere; }
+  .work-meta, .usage-line { font-size: .76rem; }
+  .usage-line { color: var(--muted); margin-top: .2rem; }
+  .work h3, .work p { margin-top: .17rem; }
+  .rules { display: grid; grid-template-columns: minmax(0, 1fr); gap: .55rem; }
+  .rule { border: 1px solid var(--line); border-radius: 10px; padding: .5rem .6rem; }
+  .rule h3, .rule p { margin-bottom: .2rem; }
+  .rule ul { margin: .2rem 0; padding-inline-start: 1.2rem; }
+  .matrix { border: 1px solid var(--line); border-radius: 10px; }
+  .matrix .details-content { padding: 0 .6rem .55rem; }
+  .matrix table { min-width: 500px; }
+  #notice { color: var(--amber); padding: .4rem 1rem; overflow-wrap: anywhere; }
+  @keyframes breathe { 50% { opacity: .6; } }
+  @keyframes orbit { to { rotate: 360deg; } }
+  @keyframes packet { from { transform: translateX(0); } to { transform: translateX(240px); } }
+  @keyframes appear { from { opacity: .45; transform: translateY(-3px); } }
+  .paused *, .paused *::after { animation-play-state: paused !important; }
+  @media (max-width: 780px) { .panels { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 420px) { .beacon-toggle { gap: .4rem .55rem; } .brand { flex: 1 0 100%; } .keys { grid-template-columns: 1fr; } .node { font-size: .7rem; } }
+  @media (prefers-reduced-motion: reduce) { *, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<main>
+  <header class="beacon" id="beacon">
+    <button type="button" class="beacon-toggle" id="beacon-toggle" aria-expanded="true" aria-controls="panels" aria-label="收起监控面板">
+      <span class="brand">Model Router</span>
+      <span class="status"><span class="dot" aria-hidden="true"></span><span id="router-status">Router Ready</span></span>
+      <span class="badge number" id="beacon-quota">CLI Quota · —</span>
+      <span class="badge number" id="beacon-tokens">今日总 Token · —</span>
+      <span class="badge" id="beacon-review">Review Gate · IDLE</span>
+      <span class="chevron" aria-hidden="true"></span>
+    </button>
+    <div class="pipeline" id="pipeline" hidden>
+      <div class="route" aria-label="实时路由">
+        <svg viewBox="0 0 360 32" preserveAspectRatio="none" aria-hidden="true">
+          <path class="wire" d="M60 16H300 M170 12l5 4-5 4 M286 12l5 4-5 4"></path>
+          <circle class="packet" cx="60" cy="16" r="3"></circle>
+        </svg>
+        <span class="node">Gemini 指挥</span>
+        <span class="node" id="worker-node">Codex 编码</span>
+        <span class="node" id="review-node">Astra 审查</span>
+      </div>
+      <div class="route-caption">
+        <time class="badge number" id="elapsed">00:00</time>
+        <span class="badge" id="live-model"></span>
+        <p class="task muted" id="live-task"></p>
+      </div>
+    </div>
+    <details class="drawer" id="drawer">
+      <summary><span>实时思考与执行流 · 点击展开/收起</span><span class="badge" id="stream-count">0 路 · 暂无运行中任务</span><span class="chevron" aria-hidden="true"></span></summary>
+      <div class="details-content" id="streams"><p class="empty">暂无运行中任务</p></div>
+    </details>
+    <p id="notice" role="status" hidden></p>
+  </header>
+
+  <div class="panels" id="panels">
+    <section class="panel" aria-labelledby="quota-title">
+      <div class="panel-head"><h2 id="quota-title">CLI 共享额度</h2><button id="refresh" type="button">刷新余额</button></div>
+      <div id="quota-panel"><p class="empty">正在加载余额…</p></div>
+    </section>
+    <section class="panel" aria-labelledby="traffic-title">
+      <div class="panel-head">
+        <h2 id="traffic-title">各模型 Token 消耗</h2>
+        <div class="filters" id="ranges" role="group" aria-label="统计范围">
+          <button type="button" data-range="today" aria-pressed="false">今日</button>
+          <button type="button" data-range="7d" aria-pressed="true">近 7 天</button>
+          <button type="button" data-range="all" aria-pressed="false">全部</button>
+        </div>
+      </div>
+      <div id="traffic-panel"><p class="empty">正在加载用量…</p></div>
+    </section>
+    <section class="panel" aria-labelledby="timeline-title">
+      <div class="panel-head">
+        <h2 id="timeline-title">模型工作记录时间线</h2>
+        <div class="filters" id="pool-filters" role="group" aria-label="模型池筛选">
+          <button type="button" data-pool="all" aria-pressed="true">全部</button>
+          <button type="button" data-pool="agy_gemini" aria-pressed="false">AGY Gemini</button>
+          <button type="button" data-pool="agy_claude" aria-pressed="false">AGY Claude</button>
+          <button type="button" data-pool="codex" aria-pressed="false">Codex</button>
+          <button type="button" data-pool="claude_mcp" aria-pressed="false">Claude MCP</button>
+        </div>
+      </div>
+      <div class="timeline" id="timeline"><p class="empty">正在加载工作记录…</p></div>
+    </section>
+    <section class="panel" aria-labelledby="rules-title">
+      <div class="panel-head"><h2 id="rules-title">当前生效路由规则（只读展示）</h2></div>
+      <div class="rules" id="rules"><p class="empty">正在加载规则…</p></div>
+    </section>
+  </div>
+</main>
+<script>
+(() => {
+  "use strict";
+
+  const ACTIVE_POLL_MS = 500;
+  const IDLE_POLL_MS = 2500;
+  const pools = { agy_gemini: "AGY Gemini", agy_claude: "AGY Claude", codex: "Codex MCP", claude_mcp: "Claude MCP", other: "其他" };
+  const tiers = ["FAST", "WORK", "HEAVY", "REVIEW", "DEEP"];
+  const streamFields = { reasoning_stream: "实时思考流 (Reasoning)", output_stream: "输出流 (Output)", command_stream: "命令/工具输出 (Command)" };
+  const stageLabels = { dispatching: "派发中", initializing: "初始化", running: "运行中", async_running: "异步运行中", reasoning: "思考中", command: "执行命令", output: "生成输出" };
+  const $ = id => document.getElementById(id);
+  const numbers = new Intl.NumberFormat("en-US");
+  const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+  const costs = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 8 });
+  const count = value => value == null ? "—" : numbers.format(value);
+  const money = value => value == null ? "—" : currency.format(value);
+  const cost = value => value == null ? "—" : costs.format(value);
+  const cache = row => (row.cache_read_tokens ?? 0) + (row.cache_creation_tokens ?? 0);
+  const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+  const poolClass = pool => Object.hasOwn(pools, pool) ? `pool-${pool}` : "";
+  const poolName = pool => Object.hasOwn(pools, pool) ? pools[pool] : pools.other;
+  const delay = () => overview?.traffic.live_activity?.active ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+
+  let overview;
+  let range = "7d";
+  let poolFilter = "all";
+  let conversationId;
+  let initialized = false;
+  let requestId = 1;
+  let pollTimer;
+  let inFlight = false;
+  let refreshPending = false;
+  let pollImmediately = false;
+  let wasActive = false;
+  const pending = new Map();
+  const rendered = new Map();
+  const streamCards = new Map();
+
+  function text(element, value) {
+    if (element.textContent !== value) element.textContent = value;
+  }
+
+  function renderWhenChanged(id, data, build) {
+    const signature = JSON.stringify(data);
+    if (rendered.get(id) === signature) return;
+    $(id).innerHTML = build();
+    rendered.set(id, signature);
+  }
+
+  function verdictText(value) {
+    const verdict = String(value ?? "").toUpperCase();
+    return verdict === "PASS" || verdict === "BLOCK" ? verdict : "";
+  }
+
+  function dateLabel(value, withTime = false) {
+    const date = value ? new Date(value) : null;
+    if (!date || Number.isNaN(+date)) return "—";
+    const options = { year: "numeric", month: "2-digit", day: "2-digit" };
+    if (withTime) Object.assign(options, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+    return date.toLocaleString("zh-CN", options);
+  }
+
+  function timerLabel(ms) {
+    const seconds = Math.floor(Math.max(0, ms || 0) / 1000);
+    return [Math.floor(seconds / 60), seconds % 60].map(part => String(part).padStart(2, "0")).join(":");
+  }
+
+  function tokensLabel(usage) {
+    if (usage == null || typeof usage === "number") return `Token ${count(usage)}`;
+    const total = usage.total_tokens ?? ((usage.input_tokens ?? 0) + (usage.output_tokens ?? 0)
+      + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0));
+    return `Token ${count(total)}`;
+  }
+
+  function makeStreamCard() {
+    const card = document.createElement("article");
+    card.className = "call";
+    card.innerHTML = `<div class="call-head"><h3></h3><span class="badge stage"></span><span class="badge number tokens"></span></div>
+      <div class="steps"></div><div class="terminals">${Object.entries(streamFields).map(([field, label]) =>
+        `<section class="terminal"><h3>${label}</h3><pre data-stream="${field}" tabindex="0" aria-label="${label}"></pre></section>`).join("")}</div>`;
+    return card;
+  }
+
+  function updateStreams(calls) {
+    const container = $("streams");
+    if (!calls.length) return;
+    if (!streamCards.size) container.replaceChildren();
+    const updated = new Set();
+    for (const [index, call] of calls.entries()) {
+      const id = call.call_id || `${call.pool}-${call.tool}-${index}`;
+      updated.add(id);
+      let card = streamCards.get(id);
+      if (!card) {
+        card = makeStreamCard();
+        streamCards.set(id, card);
+      }
+      if (container.children[index] !== card) container.insertBefore(card, container.children[index] ?? null);
+      const stage = stageLabels[call.stage] ?? call.stage ?? "运行中";
+      text(card.querySelector("h3"), [poolName(call.pool), call.model, call.effort].filter(Boolean).join(" · "));
+      text(card.querySelector(".stage"), stage);
+      text(card.querySelector(".tokens"), tokensLabel(call.live_tokens));
+      const steps = (call.steps || []).map(step => typeof step === "string" ? step : step.label || step.kind).filter(Boolean);
+      const chips = steps.map(step => `<span class="badge">${esc(step)}</span>`).join("");
+      const stepRow = card.querySelector(".steps");
+      if (stepRow.innerHTML !== chips) stepRow.innerHTML = chips;
+      for (const view of card.querySelectorAll("[data-stream]")) {
+        const stream = call[view.dataset.stream] || "等待内容…";
+        if (view.textContent === stream) continue;
+        const top = view.scrollTop;
+        const nearBottom = view.scrollHeight - top - view.clientHeight <= 36;
+        view.textContent = stream;
+        if (view.clientHeight) view.scrollTop = nearBottom ? view.scrollHeight : top;
+      }
+    }
+    for (const [id, card] of streamCards) {
+      if (updated.has(id)) continue;
+      card.remove();
+      streamCards.delete(id);
+    }
+  }
+
+  function movedToBottom() {
+    for (const view of $("streams").querySelectorAll("[data-stream]")) {
+      if (!view.dataset.opened) {
+        view.scrollTop = view.scrollHeight;
+        view.dataset.opened = "true";
+      }
+    }
+  }
+
+  function selectNode(node, label, active) {
+    if (node.dataset.label === label && node.classList.contains("current") === active) return;
+    node.dataset.label = label;
+    node.textContent = label;
+    node.classList.toggle("current", active);
+    if (active) {
+      const ring = document.createElement("span");
+      ring.className = "orbit";
+      ring.setAttribute("aria-hidden", "true");
+      node.append(ring);
+    }
+  }
+
+  function renderBeacon() {
+    const { quota, traffic, policy } = overview;
+    const live = traffic.live_activity || {};
+    const gate = traffic.review_gate || live.review_gate || {};
+    const active = live.active === true;
+    const calls = live.active_calls || [];
+    const isAstra = call => /astra/i.test(call.model || "") || call.tool === "codex_ask";
+    const reviewer = calls.find(isAstra);
+    const worker = calls.find(call => !isAstra(call));
+    const current = reviewer || worker || calls[0];
+    const verdict = verdictText(gate.last_verdict);
+    const rounds = policy.review_gate?.max_auto_fix_rounds ?? 3;
+    const review = $("beacon-review");
+    const blocked = gate.needs_review && (verdict === "BLOCK" || gate.review_rounds > 0);
+    text(review, blocked ? `Astra BLOCK · 自动修复复审中 第 ${Math.max(1, gate.review_rounds || 0)}/${rounds} 轮`
+      : `Review Gate · ${gate.needs_review ? "PENDING" : verdict === "PASS" ? "PASS" : "IDLE"}`);
+    review.classList.toggle("block", blocked);
+    review.classList.toggle("pass", !gate.needs_review && verdict === "PASS");
+    $("beacon").classList.toggle("running", active);
+    text($("router-status"), active ? "Router Active" : "Router Ready");
+    text($("beacon-quota"), `${quota.provider_name || "CLI Quota"} · ${money(quota.remaining_usd)}`);
+    text($("beacon-tokens"), `今日总 Token · ${count(traffic.today_total_tokens)}`);
+    $("pipeline").hidden = !active;
+    const stage = stageLabels[current?.stage] ?? current?.stage ?? "派发中";
+    text($("stream-count"), active ? `${calls.length} 路 · ${stage}` : `0 路 · ${streamCards.size ? "上次运行" : "暂无运行中任务"}`);
+    if (active || wasActive) {
+      if (active !== wasActive) $("drawer").open = active;
+      wasActive = active;
+    }
+    if (!active) return;
+    selectNode($("worker-node"), worker?.pool === "claude_mcp" ? "Claude MCP" : "Codex (sol) 编码", Boolean(worker));
+    selectNode($("review-node"), reviewer ? "Astra 审查中" : "Astra 审查", Boolean(reviewer));
+    text($("elapsed"), timerLabel(current?.elapsed_ms));
+    text($("live-model"), [current?.model, current?.effort].filter(Boolean).join(" / ") || "派发中");
+    text($("live-task"), current?.prompt_preview || current?.progress_note || current?.tool || "");
+    updateStreams(calls);
+    if ($("drawer").open) movedToBottom();
+  }
+
+  function renderQuota(quota) {
+    renderWhenChanged("quota-panel", quota, () => {
+      const used = quota.used_percent;
+      const progress = used == null ? "" : `<progress class="${used >= 80 ? "warn" : ""}" max="100" value="${Math.max(0, Math.min(used, 100))}" aria-label="共享月度计划已用比例"></progress>`;
+      const spend = [["今日支出", quota.daily_usage_usd], ["本周支出", quota.weekly_usage_usd], ["本月支出", quota.monthly_usage_usd]];
+      const keys = [["Codex Key", quota.keys?.codex], ["Claude Code Key", quota.keys?.claude]];
+      return `<div class="balance"><strong class="number">${money(quota.remaining_usd)}</strong><span class="muted">${esc(quota.plan_name || "共享月度计划")} · 剩余额度</span></div>
+        ${progress}<div class="legend"><span>已用 ${used == null ? "—" : `${numbers.format(used)}%`}${quota.monthly_limit_usd == null ? "" : ` · 额度 ${money(quota.monthly_limit_usd)}`}</span>
+        <span>到期 ${esc(dateLabel(quota.expires_at))}</span></div>
+        <div class="spend">${spend.map(([label, amount]) => `<div class="stat"><small>${label}</small><strong class="number">${cost(amount)}</strong></div>`).join("")}</div>
+        <div class="keys">${keys.map(([label, usage]) => `<div class="stat"><h3>${label}</h3>
+          <table class="key-table" aria-label="${label} 用量"><thead><tr><th>范围</th><th class="numeric">费用</th><th class="numeric">请求</th><th class="numeric">Token</th></tr></thead><tbody>
+          ${[["今日", "today"], ["累计", "total"]].map(([period, key]) => `<tr><th scope="row">${period}</th><td class="numeric">${cost(usage?.[`${key}_actual_cost`])}</td>
+            <td class="numeric">${count(usage?.[`${key}_requests`])}</td><td class="numeric">${count(usage?.[`${key}_tokens`])}</td></tr>`).join("")}
+          </tbody></table></div>`).join("")}</div>
+        ${quota.error ? `<p class="empty">余额查询：${esc(quota.error)}${quota.cached ? " · 显示最近一次余额" : ""}</p>` : ""}`;
+    });
+  }
+
+  function table(headings, rows, label, numericFrom = headings.length) {
+    return `<div class="table-scroll" role="region" aria-label="${label}" tabindex="0"><table aria-label="${label}">
+      <thead><tr>${headings.map((title, index) => `<th scope="col"${index >= numericFrom ? ' class="numeric"' : ""}>${title}</th>`).join("")}</tr></thead>
+      <tbody>${rows.map(row => `<tr>${row.map((cell, index) => `<td${index >= numericFrom ? ' class="numeric"' : ""}>${esc(cell)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  }
+
+  function renderTraffic(traffic) {
+    const byPool = traffic.by_pool || {};
+    const byModel = traffic.by_model || [];
+    renderWhenChanged("traffic-panel", [byPool, byModel], () => {
+      const cards = Object.entries(pools).filter(([pool]) => pool !== "other").map(([pool, label]) => {
+        const stats = byPool[pool] || {};
+        return `<div class="stat"><h3 class="${poolClass(pool)}">${label}</h3><strong class="number">${count(stats.total_tokens)} Token</strong>
+          <small>${count(stats.steps)} Calls · ${cost(stats.cost_usd)}</small></div>`;
+      });
+      const rows = byModel.map(row => [`${row.model} · ${poolName(row.pool)}`, count(row.steps), count(row.input_tokens),
+        count(cache(row)), count(row.output_tokens), count(row.total_tokens), cost(row.cost_usd)]);
+      return `<div class="pool-list">${cards.join("")}</div>${rows.length
+        ? table(["模型", "Calls", "Input", "Cache", "Output", "Total", "Cost USD"], rows, "逐模型 Token 消耗", 1)
+        : '<p class="empty">此范围暂无模型用量</p>'}`;
+    });
+  }
+
+  function renderTimeline() {
+    const records = overview?.traffic.work_records || [];
+    const rows = records.filter(row => poolFilter === "all" || row.pool === poolFilter);
+    renderWhenChanged("timeline", rows, () => rows.map(row => {
+      const verdict = verdictText(row.verdict);
+      const timestamp = row.ts_local || row.ts;
+      return `<article class="work"><div class="work-meta">
+        <time datetime="${esc(timestamp)}" class="muted">${esc(dateLabel(timestamp, true))}</time>
+        <span class="badge ${poolClass(row.pool)}">${esc(poolName(row.pool))} · ${esc(row.model || "—")}</span>
+        ${verdict ? `<span class="badge ${verdict.toLowerCase()}">[VERDICT:${verdict}]</span>` : ""}</div>
+        ${row.tool ? `<h3>${esc(row.tool)}</h3>` : ""}
+        ${row.prompt_preview ? `<p><strong>做了什么</strong> · ${esc(row.prompt_preview)}</p>` : ""}
+        ${row.summary ? `<p class="muted">${esc(row.summary)}</p>` : ""}
+        <p class="usage-line number">${count(row.duration_ms)} ms · In ${count(row.input_tokens)} / Cache ${count(cache(row))} / Out ${count(row.output_tokens)} · ${cost(row.cost_usd)}</p></article>`;
+    }).join("") || '<p class="empty">此范围暂无工作记录</p>');
+  }
+
+  function renderRules(policy, principles) {
+    const matrixWasOpen = $("matrix")?.open;
+    renderWhenChanged("rules", [policy, principles], () => {
+      const roles = Object.entries(policy.roles || {}).map(([key, role]) => [role.label || key, role.primary, role.fallback]);
+      const poolModels = Object.entries(policy.pools || {}).map(([key, pool]) => [pool.label || poolName(key), (pool.models || []).join(" / ")]);
+      const gearRows = tiers.filter(tier => policy.tiers?.[tier]).map(tier => {
+        const entry = policy.tiers[tier];
+        return [tier, entry.model, entry.reasoning_effort, (entry.fallback || []).join(" / ")];
+      });
+      const gate = policy.review_gate || {};
+      const astra = esc(policy.tiers?.REVIEW?.model ?? "Astra");
+      const rounds = esc(gate.max_auto_fix_rounds ?? 3);
+      const matrix = (policy.task_matrix || []).map(task => [task.name, task.easy, task.medium, task.hard]);
+      return `<div class="rule"><h3>四池角色分工</h3>${table(["模型池", "模型"], poolModels, "四池模型")}${table(["角色", "主选", "备用"], roles, "角色主选与备用")}</div>
+        <div class="rule"><h3>5 档 Hook 硬路由</h3>${table(["档位", "模型", "推理档", "备用"], gearRows, "Hook 硬路由")}</div>
+        <div class="rule"><h3>Astra 硬门禁 · ${gate.enabled ? "启用" : "停用"}</h3>
+          <p>业务源码变更后由 ${astra} 终审；PASS 放行，BLOCK 自动修复并复审，最多 ${rounds} 轮后升级处理。</p></div>
+        <div class="rule"><h3>卡兹克四条原则</h3><ul>${principles.map(item => `<li>${esc(item)}</li>`).join("")}</ul></div>
+        <details class="matrix" id="matrix"${matrixWasOpen ? " open" : ""}><summary><span>${matrix.length}×3 任务路由矩阵</span><span class="chevron" aria-hidden="true"></span></summary>
+          <div class="details-content">${table(["任务", "简单", "中等", "复杂"], matrix, "任务路由矩阵")}</div></details>`;
+    });
+  }
+
+  function render() {
+    renderBeacon();
+    renderQuota(overview.quota);
+    renderTraffic(overview.traffic);
+    renderTimeline();
+    renderRules(overview.policy, overview.review_principles || []);
+  }
+
+  function applyHostContext(context) {
+    if (!context) return;
+    const root = document.documentElement;
+    if (context.theme === "light" || context.theme === "dark") root.dataset.theme = context.theme;
+    for (const [key, value] of Object.entries(context.styles?.variables || {})) {
+      if (/^--(?:color-(?:background|text|border)-|font-sans$)/.test(key) && typeof value === "string") root.style.setProperty(key, value);
+    }
+    if (Object.hasOwn(context, "conversationId")) {
+      conversationId = typeof context.conversationId === "string" ? context.conversationId : undefined;
+    }
+  }
+
+  function sendRpc(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = requestId++;
+      const timeout = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`RPC 超时：${method}`));
+      }, 30000);
+      pending.set(id, { resolve, reject, timeout });
+      window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+    });
+  }
+
+  function unpack(result) {
+    const first = result?.content?.[0]?.text;
+    if (result?.isError) throw new Error(first || "MCP 工具调用失败");
+    if (result?.structuredContent) return result.structuredContent;
+    const start = typeof first === "string" ? first.indexOf("\n{") : -1;
+    if (start >= 0) return JSON.parse(first.slice(start + 1));
+    return null;
+  }
+
+  function notify(message = "") {
+    text($("notice"), message);
+    $("notice").hidden = !message;
+  }
+
+  function accept(data) {
+    if (!data?.traffic || !data?.policy || !data?.quota) return false;
+    overview = data;
+    if (!document.hidden) render();
+    return true;
+  }
+
+  function schedule(ms) {
+    clearTimeout(pollTimer);
+    if (initialized && !document.hidden && !inFlight) pollTimer = setTimeout(poll, ms);
+  }
+
+  function requestNow() {
+    pollImmediately = true;
+    schedule(0);
+  }
+
+  async function poll() {
+    if (document.hidden || inFlight) return;
+    inFlight = true;
+    pollImmediately = false;
+    const started = performance.now();
+    const requestedRange = range;
+    const requestedConversation = conversationId;
+    const forceQuota = refreshPending;
+    refreshPending = false;
+    try {
+      const args = { range: requestedRange, force_quota: forceQuota };
+      if (requestedConversation) args.conversation_id = requestedConversation;
+      const result = await sendRpc("tools/call", { name: "router_app_get_overview", arguments: args });
+      if (range === requestedRange && conversationId === requestedConversation) {
+        if (!accept(unpack(result))) throw new Error("监控返回了空数据");
+        if (!document.hidden) notify();
+      }
+    } catch (error) {
+      if (!document.hidden) notify(`刷新失败：${error.message}`);
+    } finally {
+      if (forceQuota && !refreshPending) $("refresh").disabled = false;
+      inFlight = false;
+      schedule(pollImmediately || refreshPending ? 0 : Math.max(0, delay() - (performance.now() - started)));
+    }
+  }
+
+  window.addEventListener("message", event => {
+    if (event.source !== window.parent) return;
+    const message = event.data;
+    if (!message || typeof message !== "object") return;
+    const reply = pending.get(message.id);
+    if (reply) {
+      clearTimeout(reply.timeout);
+      pending.delete(message.id);
+      if (message.error) reply.reject(new Error(message.error.message || "RPC 错误"));
+      else reply.resolve(message.result);
+    } else if (message.method === "ui/notifications/tool-result") {
+      try {
+        const data = unpack(message.params);
+        if (range === "7d" && !overview && accept(data)) schedule(delay());
+      } catch (error) {
+        if (!document.hidden) notify(error.message);
+      }
+    } else if (message.method === "ui/notifications/host-context-changed") {
+      const previous = conversationId;
+      applyHostContext(message.params);
+      if (previous !== conversationId) requestNow();
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    document.documentElement.classList.toggle("paused", document.hidden);
+    clearTimeout(pollTimer);
+    if (!document.hidden) requestNow();
+  });
+
+  $("beacon-toggle").addEventListener("click", event => {
+    const button = event.currentTarget;
+    const expanded = button.getAttribute("aria-expanded") === "true";
+    button.setAttribute("aria-expanded", String(!expanded));
+    button.setAttribute("aria-label", expanded ? "展开监控面板" : "收起监控面板");
+    $("panels").hidden = expanded;
+  });
+  $("drawer").addEventListener("toggle", () => { if ($("drawer").open) movedToBottom(); });
+  $("refresh").addEventListener("click", () => {
+    $("refresh").disabled = true;
+    refreshPending = true;
+    requestNow();
+  });
+
+  function bindFilter(id, name, apply) {
+    for (const button of $(id).querySelectorAll(`button[data-${name}]`)) {
+      button.addEventListener("click", () => {
+        if (button.getAttribute("aria-pressed") === "true") return;
+        for (const other of $(id).querySelectorAll("button")) other.setAttribute("aria-pressed", String(other === button));
+        apply(button.dataset[name]);
+      });
+    }
+  }
+  bindFilter("ranges", "range", next => { range = next; requestNow(); });
+  bindFilter("pool-filters", "pool", next => { poolFilter = next; renderTimeline(); });
+
+  async function init() {
+    if (window.parent === window) return;
+    try {
+      const result = await sendRpc("ui/initialize", {
+        protocolVersion: "2026-01-26",
+        appInfo: { name: "codex-router-ui", version: "2.0.0" },
+        appCapabilities: {},
+      });
+      applyHostContext(result?.hostContext);
+      initialized = true;
+      window.parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} }, "*");
+      schedule(pollImmediately ? 0 : delay());
+    } catch (error) {
+      notify(`初始化失败：${error.message}`);
+    }
+  }
+  init();
+})();
+</script>
+</body>
+</html>
