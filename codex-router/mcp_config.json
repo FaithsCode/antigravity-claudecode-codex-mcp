@@ -15,8 +15,12 @@
         "router_app_get_state": { "approval_mode": "approve" },
         "router_app_refresh_models": { "approval_mode": "approve" },
         "router_app_get_overview": { "approval_mode": "approve" },
+        "router_app_get_live_delta": { "approval_mode": "approve" },
         "router_get_traffic": { "approval_mode": "approve" },
-        "router_app_get_traffic": { "approval_mode": "approve" }
+        "router_app_get_traffic": { "approval_mode": "approve" },
+        "router_switch_channel": { "approval_mode": "approve" },
+        "router_app_switch_channel": { "approval_mode": "approve" },
+        "router_app_test_channel": { "approval_mode": "approve" }
       }
     }
   }

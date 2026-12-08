@@ -22,7 +22,8 @@ from codex_discovery import (  # noqa: E402
     redact_payload, redact_secrets,
 )
 from router_runtime import mapping  # noqa: E402
-from traffic_analytics import collect_traffic_snapshot  # noqa: E402
+from switch_channel import get_channel_status, switch_channels, test_channels  # noqa: E402
+from traffic_analytics import collect_live_delta, collect_traffic_snapshot  # noqa: E402
 
 SERVER_INFO = {"name": "codex-router-mcp", "version": "2.0.0"}
 CONFIG_UI_URI = "ui://codex-router/configurator.html"
@@ -42,11 +43,10 @@ _quota_retry: tuple[float, dict[str, Any]] | None = None
 
 
 REVIEW_PRINCIPLES = (
-    "**所有计划 / 方案类任务双盲提案（Neon + Opus 综合定稿）**：不分难度，按精准触发场景第 1 条执行。"
-    "**评审只读**：异构评审者 Astra 检查实际 diff、验收条件与测试结果，不改文件、不自行修复。",
-    "**审查工具断网**：审查仅使用本地材料；禁止评审沙箱的工具联网，不影响宿主连接模型端点。",
-    "**无密钥**：不要把密钥、凭据文件或带有凭据的诊断输出交给评审；由部署环境隔离审查工作区与凭据。",
-    "**只报实质阻断**：首行输出 [VERDICT:PASS] 或 [VERDICT:BLOCK]。Bug、资金错误、数据丢失、越权、安全漏洞、契约破坏或测试失败可阻断；命名和样式只提建议。",
+    "**技术/架构方案双盲 + 三厂裁决**：Medium/Hard 级技术、架构、安全方案由 `Neon`（方案 A）与无盘单轮 `claude_ask(model=\"opus\", disable_tools=True)`（方案 B，**严禁附带方案 A**）各自独立拟定，再交由 **OpenAI `gpt-6.2-astra` 匿名三厂裁决**；UI/商业长文类则由新会话无盘 `Opus` 编辑定稿。**评审只读**：Astra 只检 diff/证据，不改文件。",
+    "**轻模型侦察 + 信息缺口自报**：由主控（Neon/Hydrogen）先行搬运客观原文与精简 diff；无盘 `Opus` 遇材料不足时必须列出【信息缺口清单】由主控补料，严禁放开读盘或复用 >100K Token 毒 Session。",
+    "**审查工具断网 & 无密钥**：审查仅使用本地材料，严禁把密钥、凭据文件或含凭据诊断输出交给评审。",
+    "**只报实质阻断**：首行输出 [VERDICT:PASS] 或 [VERDICT:BLOCK]。Bug、资金错误、数据丢失、越权、安全漏洞、契约破坏或测试失败可阻断；纯命名/样式/轻微 P2 建议严禁判 BLOCK，仅列建议区。",
 )
 
 
@@ -78,7 +78,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "router_get_config",
-        "description": "Read current codex-router policy (5 Hook gears, 14×3 task routing matrix, write_guard) and live discovered Codex models.",
+        "description": "Read current codex-router policy (6 Hook gears incl. AUDIT, 14×3 task routing matrix, write_guard) and live discovered Codex models.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         "_meta": {"ui": {"visibility": ["model"]}},
@@ -102,7 +102,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "router_update_routing",
-        "description": "Update Hook gears (FAST/WORK/HEAVY/REVIEW/DEEP), task_matrix rows, allowed_models, or write_guard, then save routing_policy.json and regenerate rules/AGENTS.md.",
+        "description": "Update Hook gears (FAST/WORK/HEAVY/REVIEW/AUDIT/DEEP), task_matrix rows, allowed_models, or write_guard, then save routing_policy.json and regenerate rules/AGENTS.md.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -165,6 +165,20 @@ TOOLS: list[dict[str, Any]] = [
         "_meta": {"ui": {"visibility": ["model"]}},
     },
     {
+        "name": "router_app_get_live_delta",
+        "description": "App-only hot-path: fetch incremental live stream deltas without scanning history or querying quota.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cursors": {"type": "object"},
+                "conversation_id": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
         "name": "router_app_get_traffic",
         "description": "App-only: fetch multi-model token traffic bar chart data, step-by-step reasoning trace, and Hook audit events.",
         "inputSchema": {
@@ -175,6 +189,43 @@ TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "router_switch_channel",
+        "description": "Switch Codex and/or Claude Code API channels across configured profiles (or check status).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "string"},
+                "codex": {"type": "string"},
+                "claude": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {"ui": {"visibility": ["model"]}},
+    },
+    {
+        "name": "router_app_switch_channel",
+        "description": "App-only: switch Codex and/or Claude Code channels across configured profiles.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "string"},
+                "codex": {"type": "string"},
+                "claude": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "router_app_test_channel",
+        "description": "App-only: run a zero-token connectivity and latency probe on active Codex and Claude channels.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
 ]
@@ -214,10 +265,10 @@ def _render_agents_md(policy: dict[str, Any]) -> str:
         "",
         "Coordinate tasks across **four model pools** for best cost-efficiency, quota balance, and **heterogeneous strong-model approval (异构审批)**:",
         "",
-        f"- **Pool A — AGY Gemini**: {', '.join(f'`{m}`' for m in gemini_models)}",
-        f"- **Pool B — AGY Claude**: {', '.join(f'`{m}`' for m in claude_models)}",
-        f"- **Pool C — Codex CLI**: Allowed models: {', '.join(f'`{m}`' for m in allowed)} (or user-configured Codex CLI models). **Never use legacy `gpt-5.6-*`, `gpt-5.5`, or `gpt-6-luna`.**",
-        f"- **Pool D — Claude Code CLI**: {', '.join(f'`{m}`' for m in claude_mcp_models)} (or user-configured Claude Code models via official subscription or custom provider).",
+        f"- **Pool A — AGY Gemini**: {', '.join(f'`{m}`' for m in gemini_models)}（宿主界面手动选档，推荐日常固定 `Neon Medium` + Plan-Execute；`low_quota` 时 `write_guard=strict`）",
+        f"- **Pool B — AGY Claude**: {', '.join(f'`{m}`' for m in claude_models)}（**`scarce` 纯人工切换池**：仅在你手动切 UI 模型或 `/swarm` 时使用，已移出单对话自动降级链）",
+        f"- **Pool C — Sub2API Codex**: Allowed models: {', '.join(f'`{m}`' for m in allowed)}. **Never use legacy `gpt-5.6-*`, `gpt-5.5`, or `gpt-6-luna`.**",
+        f"- **Pool D — Claude Code (`claude` MCP)**: {', '.join(f'`{m}`' for m in claude_mcp_models)}（主力按需精准调用池，受无盘单轮、毒 Session 与独立日预算护栏管控；`claude-fable-5.1` 不进入架构与裁判路由）。",
         "",
     ]
     if roles:
@@ -241,25 +292,35 @@ def _render_agents_md(policy: dict[str, Any]) -> str:
         "",
         "## 0.6 Execution and Review Gate",
         "",
-        "- For medium/hard coding, explicitly delegate to the `codex` MCP with a route tag. Prefer `codex_start_task` / `codex_task_status` for long jobs. For writing/UI, use AGY Claude or the `claude` MCP; use `claude_start_task` / `claude_task_status` for long edits.",
-        "- After any tracked source change, call `codex_ask` with `[ROUTE:REVIEW]` (or `[ROUTE:DEEP]`) for the first review. Include the current diff scope, requirements and test results. PreToolUse injects the verdict contract; PostToolUse records the result; Stop reopens a pending or blocked turn.",
-        "- **Re-review Cache Reuse**. Starting with round 2, Astra re-reviews MUST reuse the previous Astra `thread_id` "
-        "(`codex_ask(..., thread_id=...)` or `codex_start_task(..., thread_id=...)`). "
-        "Send only the incremental diff or changed points since the previous review.",
-        "- Use `wait_sec` (for example, 60 to 120 seconds) on `codex_task_status` and `claude_task_status` "
-        "to reduce polling. Reuse `session_id` on `claude_ask` and `claude_run_task` for follow-ups "
-        "to reduce cold-start token overhead.",
+        "- For medium/hard coding, explicitly delegate to the `codex` MCP with a route tag (`codex_start_task` defaults to `sol/medium`, use `[ROUTE:HEAVY]` for `high`). For visual UI and writing, delegate directly to `claude` MCP `sonnet` (do not assume automatic fallback from AGY Claude).",
+        "- After any tracked source change, call `codex_ask` with `[ROUTE:REVIEW]` (or `[ROUTE:AUDIT]` / `[ROUTE:DEEP]` for complex/high-stakes round 1). Include the current diff scope, requirements and test results. PreToolUse injects the verdict contract; PostToolUse records the result; Stop reopens a pending or blocked turn.",
+        "- **Re-review Cache Reuse & Tier Step-Down**. Starting with round 2, Astra re-reviews MUST reuse the previous Astra `thread_id` and send only incremental diffs. Hook automatically steps down round 2+ re-reviews to `medium`; 3 consecutive BLOCKs stop auto-loop for human review.",
+        "- Use `wait_sec` (60–120s) on `codex_task_status` / `claude_task_status`. **Never reuse a `claude` `session_id` whose context exceeded 100K tokens**; double-blind calls always start fresh with `disable_tools=True`.",
         f"- Gate: `enabled={review_gate.get('enabled', True)}`, at most {review_gate.get('max_auto_fix_rounds', 3)} blocking review rounds or 6 Stop continuations per turn before escalation. Do not send user-facing intermediate fix/review reports. Do not claim PASS when the fuse or safety valve prevents approval.",
         "",
-        '### Claude Opus (`claude` MCP `model="opus"`) 精准触发场景',
+        "### Claude Opus (`claude` MCP `model=\"opus\"`) & 思考强度统一规范",
         "",
-        '1. **所有计划 / 方案类任务双盲提案（Neon + Opus 综合定稿）**：凡提示词包含做计划、出方案、规划、架构、设计（如架构设计）或 plan 等意图时，'
-        '不分任务类别或难度，优先执行本流程。Gemini `Neon` 独立拟定方案 A，同时新开无历史上下文的 `claude_ask(model="opus")`'
-        '（**严禁附带方案 A 草稿，仅传原始需求与代码现状**）独立输出方案 B；随后将方案 A 与方案 B 汇总回传给 `claude_ask(model="opus")`'
-        '（复用该次 `session_id` 命中 Cache）进行对比取舍，**由 Opus 产出最终定稿方案**。',
-        '2. **复杂前端设计系统 / 高审美页面（Hard 档）**：普通前端用 `sonnet`，涉及整套视觉风格重构、复杂交互动效时优先 AGY `Opus 5.5`（降额或需独立上下文调 `claude_run_task(model="opus")` / `claude_start_task(model="opus")`）。',
-        '3. **高危模块跨厂终审**：涉及资金、数据迁移、权限安全的核心改动，在 `gpt-6.2-astra` 初审 `[VERDICT:PASS]` 后，追加一次 `claude_ask(model="opus")` 跨厂终审，补齐单厂盲区。',
+        "1. **Effort 4+1 档规范**：`low`（机械/CRUD/小修）→ `medium`（默认主力档，覆盖常规编码/首轮常规评审/复审/前端/文案/无盘双盲提案）→ `high`（攻坚编码 `[ROUTE:HEAVY]` / 复杂评审 `[ROUTE:AUDIT]` / 高危跨厂终审）→ `xhigh`（仅限高后果首轮 `[ROUTE:DEEP]`，第 2 轮起自动回 `medium`）。**常规路由禁止未授权 `max` / `ultra`**（需用户显式授权并附 `[ALLOW_MAX_EFFORT]`）。",
+        "2. **双盲分流裁决**：Easy 规划由 Neon 单路决策，不触发双盲；Medium/Hard 技术与架构方案由 `Neon`（方案 A）+ 新会话无盘 `claude_ask(model=\"opus\", disable_tools=True)`（方案 B）→ **`gpt-6.2-astra` 匿名三厂裁决**；产品/UI/长文则由新会话无盘 `Opus` 编辑定稿。",
+        "3. **高危跨厂终审**：涉及资金、数据迁移、权限安全的核心改动，在 `gpt-6.2-astra` 初审 `[VERDICT:PASS]` 后，主控导出精简 diff 交由无盘 `claude_ask(model=\"opus\", effort=\"high\", disable_tools=True)` 做单轮跨厂终审。",
         "",
+    ])
+    rubric = policy.get("complexity_rubric")
+    if rubric:
+        lines.extend([
+            "## 0.8 复杂度边界定义 (Easy / Medium / Hard)",
+            "",
+            "同时满足多个档位时，按最高档位执行。",
+            "",
+            "| 档位 | 判定条件与执行路径 |",
+            "| :--- | :--- |",
+        ])
+        for level in ("easy", "medium", "hard"):
+            entry = rubric[level].replace("|", r"\|")
+            lines.append(f"| **{level.title()}** | {entry} |")
+        lines.append("")
+
+    lines.extend([
         "## 1. Task Type × Difficulty Routing Matrix",
         "",
         "| Domain | Task Type | 简单 (Easy) | 中等 (Medium) | 困难 (Hard — Plan + Heterogeneous Review) |",
@@ -274,30 +335,51 @@ def _render_agents_md(policy: dict[str, Any]) -> str:
         "",
         "## 2. Hard Hook Gears & Heterogeneous Approval",
         "",
-        "- **5 Codex Hook Gears (`PreToolUse`)**: Always prefix Codex prompts with:",
+        "- **6 Codex Hook Gears (`PreToolUse`)**: Always prefix Codex prompts with:",
         f"  - `[ROUTE:FAST]` → {fmt_tier('FAST')}",
         f"  - `[ROUTE:WORK]` → {fmt_tier('WORK')}",
         f"  - `[ROUTE:HEAVY]` → {fmt_tier('HEAVY')}",
         f"  - `[ROUTE:REVIEW]` → {fmt_tier('REVIEW')}",
-        f"  - `[ROUTE:DEEP]` → {fmt_tier('DEEP')}",
+        f"  - `[ROUTE:AUDIT]` → {fmt_tier('AUDIT')}",
+        f"  - `[ROUTE:DEEP]` → {fmt_tier('DEEP')}（高后果首轮，第 2 轮起自动降 `medium`）",
         f"- **Write Guard**: mode=`{guard.get('mode', 'audit_large_code')}`, threshold=`{guard.get('max_direct_code_lines', 80)}` lines.",
         "- **No Self-Approval**: Never let the authoring model approve its own high-stakes output; use `gpt-6.2-astra` (`codex_ask [ROUTE:REVIEW]`) as frontline code diff reviewer for `gpt-6.2-sol`, and reserve `Neon` / `Opus 5.5` (prefer fresh short chats for `Opus 5.5` on Pro plans) for architecture & global sign-off.",
         "- **Quota Fallback**: Strong pool `Neon` ⇄ `Opus 5.5` (`swarm(action=\"model\")` hot-swap with context) ⇄ `gpt-6.2-astra` → `gpt-6.2-sol (high)`; Execution pool `gpt-6.2-sol` → `gpt-6.1-sol` (omit `[ROUTE:...]` tag on manual fallback) → `Hydrogen` / `Sonnet`.",
         "- **Workspace Safety & Visibility**: Never edit the same `cwd` concurrently while Codex runs; inspect `changed_files`/`diff_stat` and always report model pool, model name, `reasoning_effort`, and `thread_id`. Read `codex-orchestration` skill for full details.",
     ])
+    img_cfg = policy.get("image_generation") or {}
+    if isinstance(img_cfg, dict) and img_cfg:
+        img_tiers = img_cfg.get("tiers") or {}
+        fast_m = (img_tiers.get("fast") or {}).get("model", "gpt-image-2.6-flare")
+        qual_m = (img_tiers.get("quality") or {}).get("model", "gpt-image-2.6-sunburst")
+        bal_m = (img_tiers.get("balanced") or {}).get("model", "gpt-image-2.6")
+        creds_file = img_cfg.get("credentials_file", "~/.codex/sub2api_image.json")
+        script_rel = img_cfg.get("script", "scripts/sub2api_image.py")
+        lines.extend([
+            "",
+            "## 2.2 Sub2API Image Generation",
+            "",
+            f"- **默认优先**：所有生图任务优先通过 `{script_rel}` 调用 `{img_cfg.get('provider', 'Sub2API gpt-image')}`（支持 `background=transparent` 原生透明底），仅在未配置凭据或全部回退失败时回退 `image-generator` / `gemini-api`。",
+            f"- **分档选模**：快速草图/多方案预览用 `fast`（`{fast_m}` → `2.5-flare`）；精细立绘/像素/UI/带文字定稿用 `quality`（`{qual_m}` → `2.5-sunburst`）；通用均衡用 `balanced`（`{bal_m}`）。",
+            f"- **凭据隔离**：密钥仅从环境变量 `{img_cfg.get('credentials_env', 'SUB2API_IMAGE_API_KEY')}` 或本机 `{creds_file}` 读取，严禁写入插件目录、仓库或输出到对话/评审。",
+        ])
     qt = policy.get("quota_thresholds") or {}
     cqt = qt.get("codex") or {}
     gqt = qt.get("agy_gemini") or {}
     clqt = qt.get("agy_claude") or {}
+    cmqt = qt.get("claude_mcp") or {}
+    cm_daily = float(cmqt.get("daily_budget_usd") or 0)
+    cm_daily_label = f"${cm_daily:g}" if cm_daily > 0 else "off (0)"
     lines.extend([
         "",
         "## 2.5 Quota Thresholds & Auto-Failover",
         "",
-        f"- **Shared CLI Quota Guard** (`enabled={cqt.get('enabled', False)}` by default, optional for custom API providers): warn at `{cqt.get('warn_used_percent', 80)}%` → non-review Codex calls downgrade to `{cqt.get('warn_fallback_model', 'gpt-6.1-sol')}/{cqt.get('warn_fallback_effort', 'medium')}`; stop at `{cqt.get('stop_used_percent', 95)}%` or remaining `<= ${cqt.get('min_remaining_usd', 30)}` → switch to `{cqt.get('stop_fallback_model', 'Gemini 4 Hydrogen')}`.",
+        f"- **Sub2API Codex Live Guard** (`enabled={cqt.get('enabled', True)}`): warn at `{cqt.get('warn_used_percent', 80)}%` → non-review Codex calls downgrade to `{cqt.get('warn_fallback_model', 'gpt-6.1-sol')}/{cqt.get('warn_fallback_effort', 'medium')}`; stop at `{cqt.get('stop_used_percent', 95)}%` or remaining `<= ${cqt.get('min_remaining_usd', 30)}` → switch to `{cqt.get('stop_fallback_model', 'Gemini 4 Hydrogen')}`.",
+        f"- **Claude MCP Budget Guard** (`enabled={cmqt.get('enabled', True)}`): daily cap=`{cm_daily_label}`, `claude_ask` default cap=`${cmqt.get('default_ask_max_budget_usd', 0.6)}` (`disable_tools=True`), task default cap=`${cmqt.get('default_task_max_budget_usd', 2.0)}`, max session reuse=`{cmqt.get('max_session_tokens', 100000)}` tokens.",
         f"- **AGY Gemini Pool**: status=`{gqt.get('status', 'normal')}`, trigger=`5h <= {gqt.get('min_remaining_5h_percent', 10)}% OR 7d <= {gqt.get('min_remaining_7d_percent', 10)}%` remaining → fallback=`{gqt.get('fallback_model', 'gpt-6.2-sol')}` / review=`{gqt.get('fallback_review_model', 'gpt-6.2-astra')}`.",
-        f"- **AGY Claude Pool**: status=`{clqt.get('status', 'normal')}`, trigger=`5h <= {clqt.get('min_remaining_5h_percent', 10)}% OR 7d <= {clqt.get('min_remaining_7d_percent', 10)}%` remaining → fallback=`{clqt.get('fallback_model', 'claude-sonnet-5-5 (claude MCP)')}` / review=`{clqt.get('fallback_review_model', 'gpt-6.2-astra')}`.",
+        f"- **AGY Claude Pool**: status=`{clqt.get('status', 'scarce')}` (`manual_only={clqt.get('manual_only', True)}`), **不参与自动降级链**，日常视觉/文本在 Gemini 主控中直接委派 `claude` MCP `sonnet`。",
     ])
-    for pname, pcfg in (("AGY Gemini", gqt), ("AGY Claude", clqt)):
+    for pname, pcfg in (("AGY Gemini", gqt),):
         st = str(pcfg.get("status") or "normal").lower()
         if st in ("low_quota", "warn", "exhausted"):
             fb_main = pcfg.get("fallback_model", "gpt-6.2-sol")
@@ -465,12 +547,24 @@ def _build_overview(range_key: str = "7d", force_quota: bool = False,
                     conversation_id: str | None = None) -> dict[str, Any]:
     quota = _get_overview_quota(force_quota)
     discovery = _get_app_discovery()
-    traffic = collect_traffic_snapshot(range_key=range_key, conversation_id=conversation_id)
+    traffic = collect_traffic_snapshot(
+        range_key=range_key, conversation_id=conversation_id, max_trace_steps=50,
+    )
+    for turn in traffic.get("turn_records") or []:
+        if isinstance(turn, dict) and isinstance(turn.get("details"), list) and len(turn["details"]) > 10:
+            turn["details"] = sorted(turn["details"], key=lambda d: str(d.get("ts_local") or ""))[-10:]
+    for call in (traffic.get("live_activity") or {}).get("active_calls") or []:
+        if isinstance(call, dict):
+            for sfield in ("reasoning_stream", "output_stream", "command_stream"):
+                sval = str(call.get(sfield) or "")
+                if len(sval) > 240:
+                    call[sfield] = sval[-240:]
     today = traffic if range_key == "today" else collect_traffic_snapshot(range_key="today", max_trace_steps=0)
     traffic["today_total_tokens"] = today["summary"]["total_tokens"]
     traffic["review_gate"] = traffic["live_activity"]["review_gate"]
     return {
         "quota": quota,
+        "channels": redact_payload(get_channel_status()),
         "traffic": redact_payload(traffic),
         "policy": _load_policy(),
         "discovery": discovery,
@@ -488,6 +582,9 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             force_quota=args.get("force_quota") is True,
             conversation_id=str(args.get("conversation_id") or "").strip() or None,
         )
+
+    if name == "router_app_get_live_delta":
+        return redact_payload(collect_live_delta(cursors=mapping(args.get("cursors"))))
 
     if name in ("router_get_config", "router_app_get_state"):
         return _build_state(app=name == "router_app_get_state")
@@ -520,19 +617,65 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "quota": fetch_codex_quota(force=False),
         }
 
+    if name in ("router_switch_channel", "router_app_switch_channel"):
+        global _app_discovery, _quota_retry
+        ch = str(args.get("channel") or "").strip() or None
+        codex_ch = str(args.get("codex") or "").strip() or ch
+        claude_ch = str(args.get("claude") or "").strip() or ch
+        if not codex_ch and not claude_ch:
+            return {"switched": False, "channels": redact_payload(get_channel_status())}
+        res = redact_payload(
+            switch_channels(codex=codex_ch, claude=claude_ch, refresh_mcp=True, refresh_router=False)
+        )
+        with _DISCOVERY_LOCK:
+            _app_discovery = None
+        with _QUOTA_LOCK:
+            _quota_retry = None
+        res["quota"] = _get_overview_quota(True)
+        return res
+
+    if name == "router_app_test_channel":
+        return redact_payload(test_channels())
+
     raise LookupError(f"Unknown tool: {name}")
 
 
 def _format_output(name: str, data: dict[str, Any]) -> str:
+    if name == "router_app_get_live_delta":
+        active = bool(data.get("active"))
+        calls = len(data.get("active_calls") or [])
+        return f"[Model Router · Live Delta] active={active} calls={calls}"
     if name in ("router_open_configurator", "router_app_get_overview"):
-        return "[Model Router · Live Router Observability Monitor]\n" + json.dumps(data, ensure_ascii=False)
+        tr = data.get("traffic") or {}
+        q = data.get("quota") or {}
+        rem = q.get("remaining_usd")
+        rem_str = f"${rem}" if rem is not None else "unknown"
+        turns = len(tr.get("turn_records") or [])
+        active = bool((tr.get("live_activity") or {}).get("active"))
+        return (
+            f"[Model Router · Overview] range={tr.get('range_key', '7d')} "
+            f"remaining={rem_str} turns={turns} active={active}"
+        )
+    if name in ("router_switch_channel", "router_app_switch_channel"):
+        st = (data.get("status") or data.get("channels") or {})
+        cx = (st.get("codex") or {}).get("channel", "?")
+        cl = (st.get("claude") or {}).get("channel", "?")
+        return f"[Model Router · Channel] codex={cx} claude={cl}\n" + json.dumps(data, ensure_ascii=False)
+    if name == "router_app_test_channel":
+        cx = data.get("codex") or {}
+        cl = data.get("claude") or {}
+        return (
+            f"[Model Router · Channel Test] "
+            f"codex={'OK' if cx.get('ok') else 'ERR'}({cx.get('latency_ms', 0)}ms) "
+            f"claude={'OK' if cl.get('ok') else 'ERR'}({cl.get('latency_ms', 0)}ms)"
+        )
     policy = data.get("policy") or {}
     disc = data.get("discovery") or {}
     quota = data.get("quota") or {}
     tiers = policy.get("tiers") or {}
     gear_str = ", ".join(
         f"{k}={tiers[k]['model']}/{tiers[k]['reasoning_effort']}"
-        for k in ("FAST", "WORK", "HEAVY", "REVIEW", "DEEP")
+        for k in ("FAST", "WORK", "HEAVY", "REVIEW", "AUDIT", "DEEP")
         if k in tiers
     )
     q_str = f" | Codex Bal: ${quota['remaining_usd']}" if quota.get("available") and quota.get("remaining_usd") is not None else ""
@@ -587,8 +730,8 @@ def handle_message(message: dict[str, Any]) -> dict[str, Any]:
                 "structuredContent": data,
             }
         except Exception as exc:
-            message = str(exc)
-            if name in {"router_open_configurator", "router_app_get_overview", "router_app_get_state", "router_app_refresh_models"}:
+            message = redact_secrets(str(exc))
+            if name in {"router_open_configurator", "router_app_get_overview", "router_app_get_live_delta", "router_app_get_state", "router_app_refresh_models"}:
                 message = "Model Router could not load the requested monitor data."
             return {"isError": True, "content": [{"type": "text", "text": message}]}
 
@@ -600,11 +743,11 @@ def _dispatch(message: dict[str, Any]) -> None:
     try:
         reply["result"] = handle_message(message)
     except LookupError as exc:
-        reply["error"] = {"code": -32601, "message": str(exc)}
+        reply["error"] = {"code": -32601, "message": redact_secrets(str(exc))}
     except ValueError as exc:
-        reply["error"] = {"code": -32602, "message": str(exc)}
+        reply["error"] = {"code": -32602, "message": redact_secrets(str(exc))}
     except Exception as exc:
-        reply["error"] = {"code": -32603, "message": f"CodexRouterMCP error: {exc}"}
+        reply["error"] = {"code": -32603, "message": f"CodexRouterMCP error: {redact_secrets(str(exc))}"}
     _write_stdout(reply)
 
 

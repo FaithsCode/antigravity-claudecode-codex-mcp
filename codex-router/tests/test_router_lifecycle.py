@@ -77,7 +77,10 @@ class RouterFixture(unittest.TestCase):
         self.assertEqual(pre.read_json(self.live)["call"]["stage"], "dispatching")
         self.assertEqual(pre._handle(self.payload("mcp__claude__claude_ask", {"model": "haiku", "prompt": "[ROUTE:DEEP]"}), self.policy)["overwrite"]["model"], "opus")
         self.assertEqual(pre._handle(self.payload("claude_run_task", {"prompt": "write UI"}), self.policy)["overwrite"]["model"], "sonnet")
-        self.assertNotIn("overwrite", pre._handle(self.payload("claude_ask", {"model": "haiku", "prompt": "[ROUTE:FAST]"}), self.policy))
+        fast_haiku = pre._handle(self.payload("claude_ask", {"model": "haiku", "prompt": "[ROUTE:FAST]"}), self.policy)
+        self.assertEqual(fast_haiku["decision"], "allow")
+        self.assertEqual(fast_haiku["overwrite"]["model"], "haiku")
+        self.assertTrue(fast_haiku["overwrite"]["disable_tools"])
 
     def test_fuse_for_both_and_warning_keeps_astra(self):
         self.policy["quota_thresholds"]["codex"]["enabled"] = True

@@ -18,7 +18,7 @@ LIVE_PATH = ROOT / "live_router_state.json"
 REVIEW_PATH = ROOT / "review_gate_state.json"
 TRACE_PATH = ROOT / "router_trace.jsonl"
 ACTIVE_TTL = 1200
-ROUTE_TAG = re.compile(r"\[ROUTE:(FAST|WORK|HEAVY|REVIEW|DEEP|T[123])\]", re.I)
+ROUTE_TAG = re.compile(r"\[ROUTE:(FAST|WORK|HEAVY|REVIEW|AUDIT|DEEP|T[123])\]", re.I)
 VERDICT_TAG = re.compile(r"\[VERDICT:(PASS|BLOCK)\]", re.I)
 TERMINAL = {"completed", "failed", "cancelled", "canceled", "error", "success"}
 EXEC_TOOLS = tuple(f"{server}_{action}" for server in ("codex", "claude")
@@ -112,14 +112,20 @@ def telemetry_path(server: str) -> Path:
     return Path(override).expanduser() if override else Path.home() / ".gemini/config" / f"{server}-mcp-telemetry.jsonl"
 
 
+def wrapped_args_key(args: dict[str, Any]) -> str:
+    """Return the nested argument key ('arguments' or 'Arguments') used by MCP wrappers."""
+    return "arguments" if "arguments" in args and "Arguments" not in args else "Arguments"
+
+
 def tool_target(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any], bool]:
     name = name.strip().lower()
     candidates = (*EXEC_TOOLS, "codex_task_status", "claude_task_status", "write_file", "edit_file")
-    if name in {"call_mcp_tool", "mcp_tool"}:
-        server = str(args.get("ServerName") or "").strip().lower()
-        tool = str(args.get("ToolName") or "").strip().lower()
-        if server in {"codex", "claude"} and tool.startswith(server + "_") and tool in candidates:
-            return tool, mapping(args.get("Arguments")), True
+    if name in {"call_mcp_tool", "mcp_tool", "mcp_tool_call"} or "mcp_tool" in name:
+        server = str(args.get("ServerName") or args.get("serverName") or args.get("server_name") or "").strip().lower()
+        tool = str(args.get("ToolName") or args.get("toolName") or args.get("tool_name") or "").strip().lower()
+        inner = mapping(args.get(wrapped_args_key(args)))
+        if tool in candidates and ((server in {"codex", "claude"} and tool.startswith(server + "_")) or (not server and tool.startswith(("codex_", "claude_")))):
+            return tool, inner, True
         return "", {}, True
     for tool in candidates:
         if name == tool or name.endswith(("_" + tool, "/" + tool, "." + tool, ":" + tool)):
@@ -128,10 +134,13 @@ def tool_target(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any], b
 
 
 def review_target(tool: str, args: dict[str, Any]) -> bool:
-    return tool == "codex_ask" and (
-        str(args.get("model") or "").lower().strip() == "gpt-6.2-astra"
-        or bool(re.search(r"\[ROUTE:(REVIEW|DEEP)\]", str(args.get("prompt") or ""), re.I))
-    )
+    is_astra = str(args.get("model") or "").lower().strip() == "gpt-6.2-astra"
+    has_review_tag = bool(re.search(r"\[ROUTE:(REVIEW|AUDIT|DEEP)\]", str(args.get("prompt") or ""), re.I))
+    if tool == "codex_ask":
+        return is_astra or has_review_tag
+    if tool == "codex_start_task":
+        return is_astra or has_review_tag
+    return False
 
 
 def tagged_verdict(summary: Any) -> str:

@@ -16,14 +16,14 @@
       ]
     },
     "codex": {
-      "label": "Codex CLI 池",
+      "label": "Sub2API Codex 池",
       "models": [
         "gpt-6.2-sol",
         "gpt-6.2-astra"
       ]
     },
     "claude_mcp": {
-      "label": "Claude Code CLI 池",
+      "label": "Sub2API Claude Code 池",
       "models": [
         "claude-sonnet-5-5",
         "claude-opus-5-5",
@@ -54,8 +54,13 @@
     },
     "writer_ui": {
       "label": "文本/前端创作 (Writer/UI)",
-      "primary": "Claude Sonnet",
-      "fallback": "claude-sonnet-5-5 (claude MCP)"
+      "primary": "claude-sonnet-5-5 (claude MCP)",
+      "fallback": "gpt-6.2-sol/medium（纯逻辑）或人工切 AGY Claude"
+    },
+    "image_gen": {
+      "label": "图像生成 (Image)",
+      "primary": "Sub2API gpt-image-2.6-sunburst / flare",
+      "fallback": "gpt-image-2.5-sunburst / AGY image-generator / gemini-api"
     }
   },
   "allowed_models": [
@@ -111,6 +116,14 @@
         "gpt-6-astra"
       ]
     },
+    "AUDIT": {
+      "model": "gpt-6.2-astra",
+      "reasoning_effort": "high",
+      "fallback": [
+        "gpt-6.2-sol",
+        "gpt-6-astra"
+      ]
+    },
     "DEEP": {
       "model": "gpt-6.2-astra",
       "reasoning_effort": "xhigh",
@@ -150,36 +163,41 @@
     },
     "codex_start_task": {
       "model": "gpt-6.2-sol",
-      "reasoning_effort": "high"
+      "reasoning_effort": "medium"
     },
     "codex_ask": {
       "model": "gpt-6.2-astra",
       "reasoning_effort": "medium"
     }
   },
+  "complexity_rubric": {
+    "easy": "单文件、净改动 ≤ 30 行、不新增模块/状态机/公共接口/Schema/核心算法、不涉及资金/存档/权限/并发/确定性仿真核心 → 单路直做（不触发双盲）；low_quota 下源码修改仍经 gpt-6.2-sol/low ([ROUTE:FAST])",
+    "medium": "2–4 个文件，或净改动 31–180 行，或新增独立组件/状态机/工具类，或跨模块/跨层接口改动（表现层↔仿真层、UI↔后端） → 架构/设计方案类强制双盲（Neon 方案 A + 无盘 Opus 方案 B → Astra 匿名三厂裁决）；编码走 gpt-6.2-sol/medium ([ROUTE:WORK]) → gpt-6.2-astra/medium ([ROUTE:REVIEW])",
+    "hard": "≥ 5 个文件，或净改动 > 180 行，或核心架构重构/新引擎子系统，或涉及资金/交易/存档防损/安全鉴权/确定性仿真内核/数据迁移 → 强制双盲 + 三厂裁决（[ROUTE:AUDIT]/[ROUTE:DEEP]）→ gpt-6.2-sol/high ([ROUTE:HEAVY]) → Astra 首审高档位（高危追加无盘 Opus 跨厂终审）"
+  },
   "task_matrix": [
     {
       "domain": "研发",
-      "easy": "Hydrogen / Neon",
-      "hard": "Gemini Neon 拟方案 A + 独立双盲 claude_ask(model=\"opus\") 拟方案 B → Opus 综合定稿 → gpt-6.2-astra ([ROUTE:DEEP]) 红队终审",
+      "easy": "Neon 单路（不触发双盲）",
+      "hard": "技术方案：Neon 方案 A + Opus 无盘单轮方案 B (effort=medium/high) → Astra ([ROUTE:AUDIT] high，仅高后果首审 [ROUTE:DEEP] xhigh) 匿名三厂裁决",
       "id": "arch",
-      "medium": "Gemini Neon 拟方案 A + 独立双盲 claude_ask(model=\"opus\") 拟方案 B → 汇总由 Opus 定稿输出",
+      "medium": "技术方案：Neon 方案 A + Opus 无盘单轮方案 B (effort=medium) → Astra ([ROUTE:REVIEW] medium) 匿名三厂裁决；UI/文档类由新会话无盘 Opus 编辑定稿",
       "name": "1. 架构设计/方案"
     },
     {
       "domain": "研发",
-      "easy": "1-2 文件：Hydrogen；单测/CRUD：gpt-6.2-sol/low ([ROUTE:FAST])",
-      "hard": "Neon/Opus 5.5 + gpt-6.2-astra 审方案 → codex_start_task [ROUTE:HEAVY] (gpt-6.2-sol/high) → 异构终审",
+      "easy": "机械改动：gpt-6.2-sol/low ([ROUTE:FAST]) 或 Hydrogen",
+      "hard": "双盲定稿 → codex_start_task [ROUTE:HEAVY] (gpt-6.2-sol/high) → Astra ([ROUTE:AUDIT] high / 高危首审 [ROUTE:DEEP] xhigh，第 2 轮起降 medium)",
       "id": "coding",
-      "medium": "Neon/Opus 5.5 规划 → gpt-6.2-sol/medium ([ROUTE:WORK]) 实现 → 强模型审批",
+      "medium": "Neon 规划 → gpt-6.2-sol/medium ([ROUTE:WORK]) 实现（送审前附测试与自检）→ Astra ([ROUTE:REVIEW] medium) 评审",
       "name": "2. 业务编码/重构"
     },
     {
       "domain": "研发",
-      "easy": "Hydrogen / stitch MCP",
-      "hard": "Opus 5.5（或 claude_run_task(model=\"opus\")）定设计系统与高审美页面 → Sonnet/claude MCP 实现 → astra + browser (flash) 验收",
+      "easy": "局部样式：claude MCP sonnet/low；纯逻辑：gpt-6.2-sol/low",
+      "hard": "视觉系统：claude MCP sonnet/medium（必要时无盘 Opus 定规范）→ 复杂状态/性能交 gpt-6.2-sol/high → Astra + browser (flash) 验收",
       "id": "ui",
-      "medium": "AGY Claude Sonnet → Claude MCP sonnet（AGY Claude 降额时）",
+      "medium": "视觉与组件表现：claude MCP sonnet/medium；状态/接口/单测：gpt-6.2-sol/medium",
       "name": "3. 前端 UI/交互"
     },
     {
@@ -192,10 +210,10 @@
     },
     {
       "domain": "研发",
-      "easy": "gpt-6.2-sol/low（Lint/单测）",
-      "hard": "gpt-6.2-astra ([ROUTE:DEEP]) 初审 PASS 后，高危改动（资金/数据/权限）追加 claude_ask(model=\"opus\") 跨厂异构终审",
+      "easy": "gpt-6.2-sol/low（Lint/单测）或 Astra/medium",
+      "hard": "复杂首审 Astra/high ([ROUTE:AUDIT])，资金/数据/权限高后果首审 Astra/xhigh ([ROUTE:DEEP])；同评审单第 2 轮起自动降 medium；高危 PASS 后可追加无盘 Opus/high 跨厂终审",
       "id": "review",
-      "medium": "与编写者异构的强模型（Neon / Opus 5.5 / gpt-6.2-astra）",
+      "medium": "gpt-6.2-astra/medium ([ROUTE:REVIEW])；复审仅核上轮阻断项与回归",
       "name": "5. 代码评审/安全审计"
     },
     {
@@ -256,21 +274,58 @@
     },
     {
       "domain": "创作多模态",
-      "easy": "Hydrogen（邮件/周报/摘要/翻译）",
-      "hard": "Claude Opus 5.5（或 Neon）主笔 → 另一池强模型（Neon/Opus 5.5/gpt-6.2-astra）异构审校",
+      "easy": "Hydrogen（机械整理/摘要）或 claude MCP sonnet/low",
+      "hard": "claude MCP sonnet/medium 分段写作 → 重要对外口径由无盘 Opus/medium 编辑定稿",
       "id": "writing",
-      "medium": "AGY Claude Sonnet → Claude MCP sonnet（AGY Claude 降额时）",
+      "medium": "claude MCP sonnet/medium 主笔",
       "name": "13. 文本书写/翻译"
     },
     {
       "domain": "创作多模态",
-      "easy": "Hydrogen / image-generator / gemini-api",
-      "hard": "Neon 统筹理解与策划 + Opus 5.5/Sonnet 润色脚本 + gemini-api 生成",
+      "easy": "生图优先 Sub2API gpt-image-2.6-flare（回退 2.5-flare / image-generator）；轻多模态用 Hydrogen / gemini-api",
+      "hard": "Neon 统筹理解与策划 + Opus 5.5/Sonnet 润色脚本 + 生图用 Sub2API gpt-image-2.6-sunburst（回退 2.5-sunburst），音视频用 gemini-api",
       "id": "multimodal",
-      "medium": "Neon（多模态强）+ gemini-api/mineru",
+      "medium": "生图优先 Sub2API gpt-image-2.6-sunburst（回退 2.5-sunburst，支持透明底）；多模态理解/OCR 用 Neon + mineru / gemini-api",
       "name": "14. 多模态/音视频"
     }
   ],
+  "image_generation": {
+    "provider": "Sub2API gpt-image",
+    "base_url": "https://api.psydo.top",
+    "credentials_env": "SUB2API_IMAGE_API_KEY",
+    "credentials_file": "~/.codex/sub2api_image.json",
+    "script": "scripts/sub2api_image.py",
+    "tiers": {
+      "fast": {
+        "model": "gpt-image-2.6-flare",
+        "fallback": [
+          "gpt-image-2.5-flare",
+          "gpt-image-2.6-flare-firefly"
+        ],
+        "use_case": "草图、快速出图、多方案预览"
+      },
+      "quality": {
+        "model": "gpt-image-2.6-sunburst",
+        "fallback": [
+          "gpt-image-2.5-sunburst",
+          "gpt-image-2.6-sunburst-firefly"
+        ],
+        "use_case": "精细像素立绘、UI素材、透明背景定稿、文字渲染"
+      },
+      "balanced": {
+        "model": "gpt-image-2.6",
+        "fallback": [
+          "gpt-image-2.5",
+          "gpt-image-2"
+        ],
+        "use_case": "通用均衡生图"
+      }
+    },
+    "fallback_tools": [
+      "image-generator",
+      "gemini-api"
+    ]
+  },
   "write_guard": {
     "mode": "audit_large_code",
     "max_direct_code_lines": 80,
@@ -293,7 +348,12 @@
       ".rb",
       ".swift",
       ".vue",
-      ".svelte"
+      ".svelte",
+      ".gd",
+      ".gdshader",
+      ".mjs",
+      ".cjs",
+      ".tscn"
     ],
     "allow_path_substrings": [
       ".gemini",
@@ -308,24 +368,36 @@
   },
   "quota_thresholds": {
     "codex": {
-      "enabled": false,
+      "enabled": true,
       "warn_used_percent": 80,
       "stop_used_percent": 95,
       "min_remaining_usd": 30,
+      "vercel_min_remaining_usd": 1.0,
       "daily_budget_usd": 0,
       "warn_fallback_model": "gpt-6.1-sol",
       "warn_fallback_effort": "medium",
-      "stop_fallback_model": "Gemini 4 Hydrogen"
+      "stop_fallback_model": "Gemini 4 Hydrogen",
+      "allow_max_ultra_effort": false,
+      "re_review_effort": "medium"
+    },
+    "claude_mcp": {
+      "enabled": true,
+      "daily_budget_usd": 0,
+      "default_ask_max_budget_usd": 0.6,
+      "default_task_max_budget_usd": 2.0,
+      "max_session_tokens": 100000,
+      "allow_max_effort": false
     },
     "agy_gemini": {
-      "status": "normal",
+      "status": "low_quota",
       "min_remaining_5h_percent": 10,
       "min_remaining_7d_percent": 10,
       "fallback_model": "gpt-6.2-sol",
       "fallback_review_model": "gpt-6.2-astra"
     },
     "agy_claude": {
-      "status": "normal",
+      "status": "scarce",
+      "manual_only": true,
       "min_remaining_5h_percent": 10,
       "min_remaining_7d_percent": 10,
       "fallback_model": "claude-sonnet-5-5 (claude MCP)",

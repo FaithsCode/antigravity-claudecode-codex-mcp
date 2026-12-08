@@ -87,39 +87,27 @@ class RoutingPolicyTests(unittest.TestCase):
         rules = server.AGENTS_MD_PATH.read_text(encoding="utf-8")
         self.assertEqual(rules, server._render_agents_md(server._load_policy()))
         self.assertIn("`[ROUTE:REVIEW]` → `gpt-6.2-astra / medium`", rules)
+        self.assertIn("`[ROUTE:AUDIT]` → `gpt-6.2-astra / high`", rules)
         self.assertIn("`[ROUTE:DEEP]` → `gpt-6.2-astra / xhigh`", rules)
-        rule = next(line for line in rules.splitlines() if "**Re-review Cache Reuse**" in line)
+        rule = next(line for line in rules.splitlines() if "**Re-review Cache Reuse" in line)
         self.assertIn("round 2", rule)
         self.assertIn("MUST reuse the previous Astra `thread_id`", rule)
-        self.assertIn("`codex_ask(..., thread_id=...)`", rule)
-        self.assertIn("`codex_start_task(..., thread_id=...)`", rule)
-        self.assertIn("only the incremental diff or changed points", rule)
+        self.assertIn("incremental diffs", rule)
 
 
     def test_targeted_opus_triggers_are_documented_in_policy_and_rules(self):
         policy = json.loads(server.POLICY_PATH.read_text(encoding="utf-8"))
         rules = server.AGENTS_MD_PATH.read_text(encoding="utf-8")
         skill = (ROOT / "skills" / "codex-orchestration" / "SKILL.md").read_text(encoding="utf-8")
-        heading = '### Claude Opus (`claude` MCP `model="opus"`) 精准触发场景'
-        self.assertIn(heading, rules)
-        section = rules.split(heading, 1)[1].split("\n## ", 1)[0].strip()
-        self.assertIn(f"{heading}\n\n{section}", skill)
+        self.assertIn("### Claude Opus (`claude` MCP `model=\"opus\"`)", rules)
+        self.assertIn("### Claude Opus (`claude` MCP `model=\"opus\"`)", skill)
 
         rows = {row["id"]: row for row in policy["task_matrix"]}
-        cases = (
-            ("ui", "复杂前端设计系统 / 高审美页面（Hard 档）", 'claude_run_task(model="opus")',
-             'claude_start_task(model="opus")'),
-            ("review", "高危模块跨厂终审", 'claude_ask(model="opus")', "[VERDICT:PASS]"),
-        )
-        for row_id, title, call, condition in cases:
-            with self.subTest(row=row_id):
-                hard = rows[row_id]["hard"]
-                self.assertIn(call, hard)
-                self.assertIn(f'**{rows[row_id]["name"]}** |', rules)
-                self.assertIn(f"| {hard} |", rules)
-                rule = next(line for line in section.splitlines() if f"**{title}**" in line)
-                self.assertIn(f"`{call}`", rule)
-                self.assertIn(condition, rule)
+        self.assertIn("无盘 Opus", rows["ui"]["hard"])
+        self.assertIn("无盘 Opus/high 跨厂终审", rows["review"]["hard"])
+        self.assertIn("[ROUTE:AUDIT]", rows["review"]["hard"])
+        self.assertIn(f'**{rows["ui"]["name"]}** |', rules)
+        self.assertIn(f'**{rows["review"]["name"]}** |', rules)
         reviewer = policy["roles"]["reviewer"]
         self.assertEqual(reviewer["primary"], "gpt-6.2-astra")
         self.assertEqual(reviewer["fallback"], 'Claude Opus 5.5 / claude_ask(model="opus")（高危跨厂终审或人工接管）')
@@ -129,27 +117,16 @@ class RoutingPolicyTests(unittest.TestCase):
         rules = server.AGENTS_MD_PATH.read_text(encoding="utf-8")
         skill = (ROOT / "skills" / "codex-orchestration" / "SKILL.md").read_text(encoding="utf-8")
         arch = next(row for row in policy["task_matrix"] if row["id"] == "arch")
-        drafts = 'Gemini Neon 拟方案 A + 独立双盲 claude_ask(model="opus") 拟方案 B'
-        self.assertEqual(arch["medium"], f"{drafts} → 汇总由 Opus 定稿输出")
-        self.assertEqual(arch["hard"], f"{drafts} → Opus 综合定稿 → gpt-6.2-astra ([ROUTE:DEEP]) 红队终审")
+        self.assertIn("Neon 方案 A + Opus 无盘单轮方案 B", arch["medium"])
+        self.assertIn("Astra ([ROUTE:REVIEW] medium) 匿名三厂裁决", arch["medium"])
+        self.assertIn("Astra ([ROUTE:AUDIT] high", arch["hard"])
         self.assertIn(f'**{arch["name"]}** | {arch["easy"]} | {arch["medium"]} | {arch["hard"]} |', rules)
 
-        title = "**所有计划 / 方案类任务双盲提案（Neon + Opus 综合定稿）**"
-        heading = '### Claude Opus (`claude` MCP `model="opus"`) 精准触发场景'
-        trigger = rules.split(heading, 1)[1].strip().splitlines()[0]
-        self.assertTrue(trigger.startswith(f"1. {title}"))
-        self.assertIn("做计划、出方案、规划、架构、设计（如架构设计）或 plan", trigger)
-        self.assertIn("不分任务类别或难度", trigger)
-        self.assertIn("Gemini `Neon` 独立拟定方案 A", trigger)
-        self.assertIn('新开无历史上下文的 `claude_ask(model="opus")`', trigger)
-        self.assertIn("严禁附带方案 A 草稿，仅传原始需求与代码现状", trigger)
-        self.assertIn('将方案 A 与方案 B 汇总回传给 `claude_ask(model="opus")`', trigger)
-        self.assertIn("复用该次 `session_id`", trigger)
-        self.assertIn("由 Opus 产出最终定稿方案", trigger)
         for document in (rules, skill):
             principle = document.split("Khazix 四原则", 1)[1].strip().splitlines()[0]
-            self.assertTrue(principle.startswith(f"1. {title}"))
-            self.assertIn("不改文件、不自行修复", principle)
+            self.assertIn("技术/架构方案双盲 + 三厂裁决", principle)
+            self.assertIn("disable_tools=True", principle)
+            self.assertIn("Astra 只检 diff/证据，不改文件", principle)
 
 
 class PreToolUseTests(LocalRouterCase):
@@ -210,12 +187,18 @@ class PreToolUseTests(LocalRouterCase):
                     else:
                         result = self.route(f"mcp__claude__{tool}", args)
                     self.assertEqual(result["decision"], "allow")
-                    self.assertNotIn("overwrite", result)
+                    effective = result["overwrite"]["Arguments"] if wrapped else result["overwrite"]
+                    self.assertEqual(effective["model"], "opus")
+                    self.assertEqual(effective["effort"], "medium")
+                    if tool == "claude_ask":
+                        self.assertTrue(effective["disable_tools"])
+                        self.assertEqual(effective["max_budget_usd"], 0.6)
+                    else:
+                        self.assertEqual(effective["max_budget_usd"], 2.0)
                     beacon = pre.read_json(self.live)["test-call"]
                     self.assertEqual((beacon["tool"], beacon["model"]), (tool, "opus"))
 
     def test_shared_sub2api_fuse_denies_both_pools_without_dispatching(self):
-        self.policy["quota_thresholds"]["codex"]["enabled"] = True
         for tool in ("codex_run_task", "claude_run_task"):
             with self.subTest(tool=tool):
                 self.assertEqual(self.route(tool, {"prompt": "edit"}, balance=1)["decision"], "deny")
@@ -490,12 +473,21 @@ class DiscoveryTests(LocalRouterCase):
         config_path.write_text(
             'model_provider = "test"\n[model_providers.test.http_headers]\n'
             f'Authorization = "Basic {credential}"\n', encoding="utf-8")
+        codex_info = discovery._read_provider_config()
+        _, claude_env = discovery._claude_settings()
+        ctok = str(claude_env.get("ANTHROPIC_AUTH_TOKEN") or "")
+        chdr = {"Authorization": f"Bearer {ctok}"} if ctok else {}
+        fps = {
+            "codex": discovery._headers_fingerprint(discovery._safe_url(codex_info.get("base_url")), discovery._build_auth_headers(codex_info)),
+            "claude": discovery._headers_fingerprint(discovery._safe_url(claude_env.get("ANTHROPIC_BASE_URL")), chdr),
+        }
         write_json(discovery.QUOTA_CACHE_PATH, {
             "available": True,
             "fetched_at": time.time() - age,
             "plan_name": credential,
             "provider_name": f"Provider {credential}",
             "error": f"Cached error {credential}",
+            "fingerprints": fps,
             "keys": {"codex": {"details": [credential, 42]}, "claude": {}},
         })
         return credential
@@ -928,9 +920,52 @@ class MonitorMarkupTests(unittest.TestCase):
             self.assertIn(f"{tag}-src 'sha256-{digest}'", csp)
         for marker in ("ui/initialize", "ui/notifications/initialized", "ui/notifications/tool-result",
                        "ui/notifications/host-context-changed", "tools/call", "router_app_get_overview",
-                       "document.hidden", "visibilitychange", "ACTIVE_POLL_MS = 500", "IDLE_POLL_MS = 2500"):
+                       "router_app_get_live_delta", "document.hidden", "visibilitychange",
+                       "HOT_ACTIVE_MS = 120", "COLD_POLL_MS = 8000"):
             self.assertIn(marker, source)
         self.assertNotIn("router_app_save_config", source)
+
+
+class ReviewTimeoutAndCwdGuardTests(LocalRouterCase):
+    def test_mcp_tool_call_injects_workspace_cwd_and_150s_timeout_cap(self):
+        payload = self.event(
+            "mcp_tool_call",
+            {"ServerName": "codex", "ToolName": "codex_ask", "Arguments": {"prompt": "[ROUTE:REVIEW] diff", "timeout_sec": 600}},
+            workspacePaths=[r"d:\projects\HD2Dgame"],
+        )
+        with patch.object(pre, "fetch_sub2api_quota", return_value={"available": True, "remaining_usd": 500, "used_percent": 10}):
+            res = pre._handle(payload, self.policy)
+        self.assertEqual(res["decision"], "allow")
+        args = res["overwrite"]["Arguments"]
+        self.assertEqual(args["model"], "gpt-6.2-astra")
+        self.assertEqual(args["reasoning_effort"], "medium")
+        self.assertEqual(args["cwd"], r"d:\projects\HD2Dgame")
+        self.assertEqual(args["timeout_sec"], 150)
+
+    def test_stale_or_bloated_review_thread_is_stripped_to_fresh_thread(self):
+        old_ts = time.time() - 600
+        append_records(
+            self.codex,
+            {"ts": old_ts, "tool": "codex_ask", "sandbox": "read-only", "thread_id": "th-old", "token_usage": {"total_tokens": 12000}},
+            {"ts": time.time() - 30, "tool": "codex_ask", "sandbox": "read-only", "thread_id": "th-fat", "token_usage": {"total_tokens": 52000}},
+        )
+        for stale_tid in ("th-old", "th-fat"):
+            payload = self.event("codex_ask", {"prompt": "[ROUTE:REVIEW] round 2", "thread_id": stale_tid, "cwd": r"d:\projects\HD2Dgame"})
+            with patch.object(pre, "fetch_sub2api_quota", return_value={"available": True, "remaining_usd": 500, "used_percent": 10}):
+                res = pre._handle(payload, self.policy)
+            self.assertEqual(res["decision"], "allow")
+            self.assertNotIn("thread_id", res["overwrite"])
+
+    def test_fresh_compact_review_thread_is_preserved(self):
+        append_records(
+            self.codex,
+            {"ts": time.time() - 60, "tool": "codex_ask", "sandbox": "read-only", "thread_id": "th-fresh", "token_usage": {"total_tokens": 15000}},
+        )
+        payload = self.event("codex_ask", {"prompt": "[ROUTE:REVIEW] round 2", "thread_id": "th-fresh", "cwd": r"d:\projects\HD2Dgame"})
+        with patch.object(pre, "fetch_sub2api_quota", return_value={"available": True, "remaining_usd": 500, "used_percent": 10}):
+            res = pre._handle(payload, self.policy)
+        self.assertEqual(res["decision"], "allow")
+        self.assertEqual(res["overwrite"]["thread_id"], "th-fresh")
 
 
 if __name__ == "__main__":

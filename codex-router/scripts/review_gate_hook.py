@@ -106,7 +106,7 @@ def _find_review(rows, cid: str, state: dict[str, Any], now: float, *, strict: b
     end = epoch(attempt.get("ended_at"))
     matches = []
     for row in rows:
-        if row.get("tool") != "codex_ask" or "astra" not in str(row.get("model") or "").lower():
+        if row.get("tool") not in {"codex_ask", "codex_start_task", "codex_task_status"} or "astra" not in str(row.get("model") or "").lower():
             continue
         if row.get("error") or (_status(row) and _status(row) not in _SUCCESS):
             continue
@@ -147,6 +147,8 @@ def _update_live(tool: str, args: dict[str, Any], result: dict[str, Any], cid: s
             for k, entry in list(live.items()):
                 entry = mapping(entry)
                 if entry.get("job_id") == job_id and entry.get("conversation_id") == cid and entry.get("tool") == tool.replace("_task_status", "_start_task"):
+                    if not captured:
+                        captured = entry
                     del live[k]
     return captured
 
@@ -241,19 +243,21 @@ def _post(payload: dict[str, Any], cid: str, state: dict[str, Any], now: float, 
     if failed:
         return
     completed_job = tool.endswith(("_start_task", "_task_status")) and _status(result) in _SUCCESS
-    if tool.endswith("_run_task") or completed_job:
-        server = tool.split("_", 1)[0]
-        job_id = result.get("job_id") or args.get("job_id")
-        files = _task_files(server, tool, cid, call_id, args, result)
-        if _may_change_code(files, extensions):
-            _mark_change(state, server, now, f"{server}:{job_id}" if completed_job and job_id else "")
-    elif tool in {"write_file", "edit_file"}:
-        path = str(args.get("Path") or args.get("TargetFile") or args.get("FilePath") or args.get("file_path") or args.get("path") or "")
-        if _is_code(path, extensions):
-            _mark_change(state, str(payload.get("modelName") or "agy"), now)
-    elif review_target(tool, args) or beacon.get("is_review"):
+    job_id = str(result.get("job_id") or args.get("job_id") or "")
+    review_jobs = list(state.get("review_jobs") or [])
+    processed_reviews = list(state.get("processed_review_jobs") or [])
+    is_review_call = review_target(tool, args) or bool(beacon.get("is_review")) or (
+        tool == "codex_task_status" and bool(job_id) and job_id in review_jobs
+    )
+    if is_review_call:
+        if tool == "codex_start_task" and job_id and job_id not in review_jobs:
+            state["review_jobs"] = (review_jobs + [job_id])[-50:]
+        if tool == "codex_task_status" and job_id and job_id in processed_reviews:
+            return
+        if tool == "codex_task_status" and _status(result) not in _SUCCESS:
+            return
         attempt = {
-            "call_id": call_id, "mcp_call_id": result.get("call_id"), "job_id": result.get("job_id"),
+            "call_id": call_id, "mcp_call_id": result.get("call_id"), "job_id": job_id or None,
             "ended_at": now,
             "thread_id": result.get("thread_id") or args.get("thread_id"), "turn_id": result.get("turn_id"),
         }
@@ -261,10 +265,13 @@ def _post(payload: dict[str, Any], cid: str, state: dict[str, Any], now: float, 
         started = epoch(beacon.get("started_at"))
         if started is None and call_id and prior.get("call_id") == call_id:
             started = epoch(prior.get("started_at"))
+        if started is None and job_id and prior.get("job_id") == job_id:
+            started = epoch(prior.get("started_at"))
         rows = list(read_records(telemetry_path("codex"), tail=300))
         if started is None:
             for row in reversed(rows):
-                if (row.get("tool") == tool and "astra" in str(row.get("model") or "").lower()
+                if (row.get("tool") in {"codex_ask", "codex_start_task", "codex_task_status"}
+                        and "astra" in str(row.get("model") or "").lower()
                         and _matches_review(row, cid, attempt)):
                     started = epoch(row.get("timestamp") or row.get("ts"))
                     break
@@ -272,12 +279,33 @@ def _post(payload: dict[str, Any], cid: str, state: dict[str, Any], now: float, 
             return  # Do not replace a known review attempt with an undated callback.
         if (started is not None and started > now) or not _record_attempt(state, attempt, now if started is None else started):
             return
-        # A direct response belongs to this call. Without a known start, use only
-        # telemetry at or after the observed request, not the unverified response.
-        verdict = _verdict(result.get("text"), strict=True) if started is not None else ""
+        if tool == "codex_start_task" and _status(result) not in _SUCCESS:
+            return
+        changed_ts = epoch(state.get("last_code_change_ts"))
+        req_ts = epoch(state.get("review_requested_ts"))
+        if (changed_ts is not None and started is not None and started < changed_ts) or (
+            req_ts is not None and started is not None and started < req_ts
+        ):
+            return
+        if prior and job_id and prior.get("job_id") and prior.get("job_id") != job_id:
+            return
+        verdict = _verdict(result.get("text") or result.get("progress_note"), strict=True) if started is not None else ""
         if not verdict:
             verdict = _find_review(rows, cid, state, now, strict=False)
+        if verdict and job_id and tool in {"codex_start_task", "codex_task_status"}:
+            state["processed_review_jobs"] = (processed_reviews + [job_id])[-50:]
         _apply_verdict(state, verdict)
+    elif tool.endswith("_run_task") or completed_job:
+        if tool == "codex_task_status" and job_id and job_id in processed_reviews:
+            return
+        server = tool.split("_", 1)[0]
+        files = _task_files(server, tool, cid, call_id, args, result)
+        if _may_change_code(files, extensions):
+            _mark_change(state, server, now, f"{server}:{job_id}" if completed_job and job_id else "")
+    elif tool in {"write_file", "edit_file"}:
+        path = str(args.get("Path") or args.get("TargetFile") or args.get("FilePath") or args.get("file_path") or args.get("path") or "")
+        if _is_code(path, extensions):
+            _mark_change(state, str(payload.get("modelName") or "agy"), now)
 
 
 def _sync_jobs(cid: str, state: dict[str, Any], now: float, extensions: set[str]) -> None:
@@ -286,6 +314,13 @@ def _sync_jobs(cid: str, state: dict[str, Any], now: float, extensions: set[str]
     entries = [entry for entry in entries if entry.get("conversation_id") == cid and not expires(entry, now)]
     terminal = set()
     changes = []
+    review_jobs = set(state.get("review_jobs") or [])
+    processed_reviews = list(state.get("processed_review_jobs") or [])
+    review_verdicts = []
+    changed_ts = epoch(state.get("last_code_change_ts"))
+    req_ts = epoch(state.get("review_requested_ts"))
+    current_attempt = mapping(state.get("review_attempt"))
+    current_job = str(current_attempt.get("job_id") or "")
     for server in ("codex", "claude"):
         jobs = {str(entry["job_id"]) for entry in entries if entry.get("stage") == "async_running"
                 and entry.get("tool") == f"{server}_start_task" and entry.get("job_id")}
@@ -299,10 +334,32 @@ def _sync_jobs(cid: str, state: dict[str, Any], now: float, extensions: set[str]
                     or row.get("tool") not in {f"{server}_{action}" for action in ("start_task", "run_task", "task_status")}):
                 continue
             terminal.add((server, job))
-            if _status(row) in _SUCCESS and not row.get("error") and _may_change_code(row.get("changed_files"), extensions):
+            if server == "codex" and (job in review_jobs or any(
+                e.get("job_id") == job and e.get("is_review") for e in entries
+            )):
+                if _status(row) in _SUCCESS and not row.get("error"):
+                    entry_started = next((epoch(e.get("started_at")) for e in entries if e.get("job_id") == job), None)
+                    v = _verdict(row.get("summary_preview") or row.get("text"), strict=True)
+                    if v:
+                        review_verdicts.append((job, v, entry_started))
+            elif _status(row) in _SUCCESS and not row.get("error") and _may_change_code(row.get("changed_files"), extensions):
                 changes.append((_finished_at(row) or now, server, job))
     for timestamp, server, job in sorted(changes):
         _mark_change(state, server, timestamp, f"{server}:{job}")
+    latest_change = epoch(state.get("last_code_change_ts")) or changed_ts
+    latest_req = epoch(state.get("review_requested_ts")) or req_ts
+    for job, v, entry_started in review_verdicts:
+        if job in processed_reviews:
+            continue
+        if latest_change is not None and entry_started is not None and entry_started < latest_change:
+            continue
+        if latest_req is not None and entry_started is not None and entry_started < latest_req:
+            continue
+        if current_job and current_job != job:
+            continue
+        processed_reviews.append(job)
+        state["processed_review_jobs"] = processed_reviews[-50:]
+        _apply_verdict(state, v)
     if terminal:
         with edit_state(LIVE_PATH) as live:
             for key, entry in list(live.items()):

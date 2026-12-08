@@ -7,6 +7,7 @@ codex_mcp.discovery module without ever exposing API tokens or credentials.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 from http.client import HTTPException
 import json
 import math
@@ -30,8 +31,7 @@ def _import_codex_mcp_discovery() -> Any | None:
     repo = os.environ.get("CODEX_MCP_REPO", "").strip()
     candidates = [
         Path(repo) if repo else None,
-        Path(__file__).resolve().parents[2] / "antigravity-codex-mcp",
-        Path.home() / ".gemini" / "antigravity" / "antigravity-codex-mcp",
+        Path.home() / ".gemini" / "antigravity" / "scratch" / "antigravity-codex-mcp",
     ]
     for path in candidates:
         if path and (path / "codex_mcp" / "discovery.py").is_file():
@@ -88,6 +88,8 @@ def _fetch_provider_models(provider_info: dict[str, Any]) -> tuple[list[str], st
     last_err: str | None = None
     for suffix in ("/v1/models", "/models"):
         url = base_url + suffix
+        if base_url.rstrip("/").endswith("/codex/v1") and suffix == "/v1/models":
+            url = base_url[: -len("/codex/v1")] + "/v1/models"
         try:
             req = urllib.request.Request(url, headers=headers)
             with opener.open(req, timeout=8) as resp:
@@ -185,10 +187,32 @@ def _claude_settings() -> tuple[dict[str, Any], dict[str, Any]]:
     return settings, mapping(settings.get("env"))
 
 
+def _channel_profile_secrets() -> set[str]:
+    profiles_path = Path.home() / ".codex" / "channel_profiles.json"
+    if not profiles_path.is_file():
+        return set()
+    data = read_json(profiles_path)
+    found: set[str] = set()
+    for prof in data.values():
+        if not isinstance(prof, dict):
+            continue
+        codex_p = mapping(prof.get("codex"))
+        claude_p = mapping(prof.get("claude"))
+        for token in (
+            codex_p.get("experimental_bearer_token"),
+            claude_p.get("ANTHROPIC_AUTH_TOKEN"),
+            claude_p.get("ANTHROPIC_API_KEY"),
+        ):
+            if isinstance(token, str) and token.strip():
+                found.add(token.strip())
+    return found
+
+
 def configured_secrets(provider_info: dict[str, Any] | None = None) -> set[str]:
     provider = _read_provider_config() if provider_info is None else provider_info
     _, claude_env = _claude_settings()
     secrets = {str(provider.get("_token") or ""), os.environ.get(str(provider.get("_env_key") or ""), "")}
+    secrets.update(_channel_profile_secrets())
     for key in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"):
         secrets.update((str(claude_env.get(key) or ""), os.environ.get(key, "")))
     for key, value in (*mapping(provider.get("_http_headers")).items(),
@@ -208,7 +232,7 @@ def configured_secrets(provider_info: dict[str, Any] | None = None) -> set[str]:
 
 
 _BEARER_PATTERN = r"\bbearer[ \t]+[A-Za-z0-9._~+/%=-]+"
-_KEY_PATTERN = r"\bsk-[A-Za-z0-9_-]+"
+_KEY_PATTERN = r"\b(?:sk-[A-Za-z0-9_-]+|vck_[A-Za-z0-9_-]+)"
 
 
 def redact_secrets(text: str, *, secrets: set[str] | None = None) -> str:
@@ -262,10 +286,7 @@ def discover_claude_models() -> dict[str, Any]:
 
     repo = os.environ.get("CLAUDE_MCP_REPO", "").strip()
     candidates = [Path(repo).expanduser()] if repo else []
-    candidates.extend([
-        Path(__file__).resolve().parents[2] / "antigravity-claude-mcp",
-        Path.home() / ".gemini/antigravity/antigravity-claude-mcp",
-    ])
+    candidates.append(Path.home() / ".gemini/antigravity/scratch/antigravity-claude-mcp")
     linked = False
     claude_exe = None
     for path in candidates:
@@ -326,6 +347,36 @@ def _usage_fields(raw: dict[str, Any]) -> dict[str, Any]:
 def _query_usage(base_url: str, headers: dict[str, str]) -> tuple[dict[str, Any], str]:
     if not base_url or not any(value.strip() for name, value in headers.items() if name.lower() != "user-agent"):
         return {}, "missing endpoint or key"
+    if _host_key(base_url) == "https://ai-gateway.vercel.sh":
+        url = "https://ai-gateway.vercel.sh/v1/credits"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.build_opener(_NoRedirect()).open(req, timeout=6) as resp:
+                raw = json.loads(resp.read(2_000_000))
+            bal = _money(raw.get("balance")) if isinstance(raw, dict) else None
+            if bal is None:
+                return {}, "invalid vercel credits payload"
+            used_total = _money(raw.get("total_used")) or 0.0
+            return {
+                "planName": "Vercel AI Gateway",
+                "provider_kind": "vercel",
+                "unit": "USD",
+                "remaining": bal,
+                "team_total_used_usd": used_total,
+                "subscription": {
+                    "monthly_limit_usd": None,
+                    "monthly_usage_usd": None,
+                },
+                "usage": {
+                    "today": {"actual_cost": 0.0, "requests": 0, "total_tokens": 0},
+                    "total": {"actual_cost": 0.0, "requests": 0, "total_tokens": 0},
+                },
+            }, ""
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            return {}, f"HTTP {exc.code}"
+        except (OSError, HTTPException, ValueError, RecursionError):
+            return {}, "vercel credits request failed"
     url = base_url + ("/usage" if base_url.endswith("/v1") else "/v1/usage")
     try:
         req = urllib.request.Request(url, headers=headers)
@@ -341,54 +392,189 @@ def _query_usage(base_url: str, headers: dict[str, str]) -> tuple[dict[str, Any]
         return {}, "usage request failed"
 
 
-def fetch_sub2api_quota(force: bool = False, cache_ttl_sec: int = 60) -> dict[str, Any]:
-    """Query both keys; sum key counters without double-counting the subscription."""
-    now = time.time()
-    cache = read_json(QUOTA_CACHE_PATH)
-    # Ignore the old single-key cache format on upgrade.
-    if set(mapping(cache.get("keys"))) != {"codex", "claude"}:
-        cache = {}
-    age = now - (_number(cache.get("fetched_at")) or 0)
-    if not force and cache.get("available") and 0 <= age < cache_ttl_sec:
-        return redact_payload({**cache, "cached": True})
+def _headers_fingerprint(base_url: str, headers: dict[str, str]) -> str:
+    auth_items = sorted(
+        (k.lower(), str(v))
+        for k, v in headers.items()
+        if k.lower() != "user-agent" and str(v).strip()
+    )
+    if not base_url and not auth_items:
+        return ""
+    payload = json.dumps({"base": base_url, "auth": auth_items}, sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
+
+def _host_key(base_url: str) -> str:
+    if not base_url:
+        return ""
+    try:
+        parts = urlsplit(base_url)
+        return f"{parts.scheme}://{parts.netloc}".lower()
+    except ValueError:
+        return base_url.lower()
+
+
+def _channel_quota(raw: dict[str, Any], error: str, secrets: set[str]) -> dict[str, Any]:
+    sub = mapping(raw.get("subscription"))
+    limit = _money(sub.get("monthly_limit_usd"))
+    used = _money(sub.get("monthly_usage_usd"))
+    remaining = _money(raw.get("remaining"))
+    uf = _usage_fields(raw)
+    is_vercel = raw.get("provider_kind") == "vercel" or raw.get("planName") == "Vercel AI Gateway"
+    used_percent = None
+    if not is_vercel:
+        if limit is not None and limit > 0 and used is not None:
+            used_percent = round(100 * used / limit, 2)
+        elif remaining is not None and remaining + uf["total_actual_cost"] > 0:
+            used_percent = round(100 * uf["total_actual_cost"] / (remaining + uf["total_actual_cost"]), 2)
+    return {
+        "available": bool(raw),
+        "provider_kind": "vercel" if is_vercel else ("sub2api" if raw else ""),
+        "plan_name": _public_text(raw.get("planName"), secrets),
+        "remaining_usd": remaining,
+        "monthly_limit_usd": limit,
+        "monthly_usage_usd": used,
+        "team_total_used_usd": _money(raw.get("team_total_used_usd")) if is_vercel else None,
+        "weekly_usage_usd": _money(sub.get("weekly_usage_usd")),
+        "daily_usage_usd": _money(sub.get("daily_usage_usd")),
+        "used_percent": used_percent,
+        "expires_at": _public_text(sub.get("expires_at"), secrets) or None,
+        **uf,
+        "error": error or None,
+    }
+
+
+def fetch_sub2api_quota(force: bool = False, cache_ttl_sec: int = 60) -> dict[str, Any]:
+    """Query both keys; invalidate cache on key/endpoint fingerprint change."""
+    now = time.time()
     codex = _read_provider_config()
     _, env = _claude_settings()
-    claude_token = str(env.get("ANTHROPIC_AUTH_TOKEN") or "")
+    codex_base = _safe_url(codex.get("base_url"))
+    claude_base = _safe_url(env.get("ANTHROPIC_BASE_URL"))
     codex_headers = _build_auth_headers(codex)
+    claude_token = str(env.get("ANTHROPIC_AUTH_TOKEN") or "")
     claude_headers = {"User-Agent": "codex-router/2.0"}
     if claude_token:
         claude_headers["Authorization"] = f"Bearer {claude_token}"
+
+    fingerprints = {
+        "codex": _headers_fingerprint(codex_base, codex_headers),
+        "claude": _headers_fingerprint(claude_base, claude_headers),
+    }
+
+    cache = read_json(QUOTA_CACHE_PATH)
+    if set(mapping(cache.get("keys"))) != {"codex", "claude"}:
+        cache = {}
+    cached_fps = mapping(cache.get("fingerprints"))
+    # Missing fingerprints in cache are untrusted and invalidated.
+    channel_changed = bool(cache) and cached_fps != fingerprints
+    if channel_changed:
+        cache = {}
+    age = now - (_number(cache.get("fetched_at")) or 0)
+    if not force and not channel_changed and cache.get("available") and 0 <= age < cache_ttl_sec:
+        return redact_payload({**cache, "cached": True, "stale": False})
+
     # Both requests fit within the synchronous PreToolUse hook timeout.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        cf = pool.submit(_query_usage, _safe_url(codex.get("base_url")), codex_headers)
-        af = pool.submit(_query_usage, _safe_url(env.get("ANTHROPIC_BASE_URL")), claude_headers)
+        cf = pool.submit(_query_usage, codex_base, codex_headers)
+        af = pool.submit(_query_usage, claude_base, claude_headers)
         responses = {"codex": cf.result(), "claude": af.result()}
 
     errors = "; ".join(f"{key}: {error}" for key, (_, error) in responses.items() if error)
     live = [raw for raw, _ in responses.values() if raw]
     secrets = configured_secrets(codex)
     if not live and cache.get("available"):
-        return redact_payload({**cache, "cached": True, "error": errors}, secrets=secrets)
+        return redact_payload({**cache, "cached": True, "stale": True, "error": errors}, secrets=secrets)
+    if not live and channel_changed:
+        return {
+            "available": False, "provider_name": "Sub2API", "plan_name": "", "unit": "USD",
+            "remaining_usd": None, "monthly_limit_usd": None, "monthly_usage_usd": None,
+            "weekly_usage_usd": None, "daily_usage_usd": None, "used_percent": None,
+            "expires_at": None, "today_actual_cost": 0.0, "total_actual_cost": 0.0,
+            "today_requests": 0, "total_requests": 0, "today_tokens": 0, "total_tokens": 0,
+            "fetched_at": now, "cached": False, "stale": False, "channel_changed": True,
+            "limit_changed": False, "shared_billing": _host_key(codex_base) == _host_key(claude_base),
+            "fingerprints": fingerprints, "error": errors or "new channel quota unavailable",
+            "keys": {"codex": _usage_fields({}), "claude": _usage_fields({})},
+            "channels": {
+                "codex": _channel_quota({}, responses["codex"][1], secrets),
+                "claude": _channel_quota({}, responses["claude"][1], secrets),
+            },
+        }
 
-    # Prefer the key with a subscription; use the lowest observed balance for the fuse.
+    codex_raw, _ = responses["codex"]
+    claude_raw, _ = responses["claude"]
+    codex_sub = mapping(codex_raw.get("subscription"))
+    claude_sub = mapping(claude_raw.get("subscription"))
+    both_ok = bool(codex_raw) and bool(claude_raw)
+    same_host = bool(codex_base) and bool(claude_base) and _host_key(codex_base) == _host_key(claude_base)
+    c_lim = _money(codex_sub.get("monthly_limit_usd"))
+    a_lim = _money(claude_sub.get("monthly_limit_usd"))
+    c_exp = codex_sub.get("expires_at")
+    a_exp = claude_sub.get("expires_at")
+    c_rem = _money(codex_raw.get("remaining"))
+    a_rem = _money(claude_raw.get("remaining"))
+    cid_codex = codex_sub.get("id")
+    cid_claude = claude_sub.get("id")
+    codex_is_vercel = codex_raw.get("provider_kind") == "vercel"
+    claude_is_vercel = claude_raw.get("provider_kind") == "vercel"
+    if codex_is_vercel or claude_is_vercel:
+        same_ledger = (
+            both_ok
+            and codex_is_vercel
+            and claude_is_vercel
+            and same_host
+            and _headers_fingerprint("", codex_headers) == _headers_fingerprint("", claude_headers)
+        )
+    elif cid_codex and cid_claude:
+        same_ledger = both_ok and same_host and (cid_codex == cid_claude)
+    else:
+        same_ledger = (
+            both_ok
+            and same_host
+            and not cid_codex
+            and not cid_claude
+            and c_lim is not None and c_lim == a_lim
+            and bool(c_exp) and c_exp == a_exp
+            and c_rem is not None and c_rem == a_rem
+        )
+    shared_billing = same_ledger
     raw = next((r for r in live if mapping(r.get("subscription"))), live[0] if live else {})
     sub = mapping(raw.get("subscription"))
     remaining = min((n for r in live if (n := _money(r.get("remaining"))) is not None), default=None)
     limit = _money(sub.get("monthly_limit_usd"))
     used = _money(sub.get("monthly_usage_usd"))
     keys = {key: _usage_fields(data) for key, (data, _) in responses.items()}
+    channels = {key: _channel_quota(data, err, secrets) for key, (data, err) in responses.items()}
     totals = {field: sum(key[field] for key in keys.values()) for field in _usage_fields({})}
     for field in ("today_actual_cost", "total_actual_cost"):
         totals[field] = round(totals[field], 4)
+    has_vercel = any(r.get("provider_kind") == "vercel" or r.get("planName") == "Vercel AI Gateway" for r in live)
+    all_vercel = bool(live) and all(r.get("provider_kind") == "vercel" or r.get("planName") == "Vercel AI Gateway" for r in live)
+    vercel_used_vals = [v for r in live if r.get("provider_kind") == "vercel" and (v := _money(r.get("team_total_used_usd"))) is not None]
+    if all_vercel and vercel_used_vals:
+        team_total_used = round(vercel_used_vals[0], 4) if (same_ledger or len(vercel_used_vals) == 1) else None
+    else:
+        team_total_used = vercel_used_vals[0] if len(vercel_used_vals) == 1 else None
     used_percent = None
-    if limit is not None and limit > 0 and used is not None:
-        used_percent = round(100 * used / limit, 2)
-    elif remaining is not None and remaining + totals["total_actual_cost"] > 0:
-        used_percent = round(100 * totals["total_actual_cost"] / (remaining + totals["total_actual_cost"]), 2)
+    if not all_vercel:
+        if limit is not None and limit > 0 and used is not None:
+            used_percent = round(100 * used / limit, 2)
+        elif not has_vercel and remaining is not None and remaining + totals["total_actual_cost"] > 0:
+            used_percent = round(100 * totals["total_actual_cost"] / (remaining + totals["total_actual_cost"]), 2)
+    prev_limit = _money(cache.get("monthly_limit_usd")) if cache else None
+    limit_changed = (
+        not channel_changed and prev_limit is not None and limit is not None and prev_limit != limit
+    )
+    if all_vercel:
+        provider_name = "Vercel AI Gateway"
+    elif shared_billing is False and len(live) == 2 and has_vercel:
+        provider_name = "混合通道 (Codex/Claude)"
+    else:
+        provider_name = _public_text(codex.get("provider_name"), secrets) if responses["codex"][0] else "Sub2API"
     result = {
         "available": bool(live),
-        "provider_name": _public_text(codex.get("provider_name"), secrets) if responses["codex"][0] else "CLI Provider",
+        "provider_name": provider_name,
         "plan_name": _public_text(raw.get("planName"), secrets),
         "unit": _public_text(raw.get("unit"), secrets) or "USD",
         "remaining_usd": remaining,
@@ -396,13 +582,20 @@ def fetch_sub2api_quota(force: bool = False, cache_ttl_sec: int = 60) -> dict[st
         "monthly_usage_usd": used,
         "weekly_usage_usd": _money(sub.get("weekly_usage_usd")),
         "daily_usage_usd": _money(sub.get("daily_usage_usd")),
+        "team_total_used_usd": team_total_used,
         "used_percent": used_percent,
         "expires_at": _public_text(sub.get("expires_at"), secrets) or None,
         **totals,
         "fetched_at": now,
         "cached": False,
+        "stale": False,
+        "channel_changed": channel_changed,
+        "limit_changed": limit_changed,
+        "shared_billing": shared_billing,
+        "fingerprints": fingerprints,
         "error": errors or None,
         "keys": keys,
+        "channels": channels,
     }
     if live:
         try:
